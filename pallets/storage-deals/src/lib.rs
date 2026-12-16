@@ -76,6 +76,12 @@ pub mod pallet {
         type CloseGraceEpochs: Get<EpochIndex>;
         #[pallet::constant]
         type CancelFeeEpochs: Get<EpochIndex>;
+        /// Bond reserved from a provider when it accepts a slot and returned when
+        /// it activates. Forfeited to the client if the assignment expires or the
+        /// deal is abandoned while the slot is still only `Accepted`, which makes
+        /// slot squatting cost money.
+        #[pallet::constant]
+        type AcceptBond: Get<BalanceOf<Self>>;
     }
 
     #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Clone, PartialEq, Eq, Debug)]
@@ -157,6 +163,19 @@ pub mod pallet {
         OptionQuery,
     >;
 
+    /// Providers barred from (re-)accepting a slot of this deal: set when one of
+    /// their assignments expired un-activated. Cleared when the deal ends.
+    #[pallet::storage]
+    pub type BarredProviders<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        DealId,
+        Blake2_128Concat,
+        T::AccountId,
+        (),
+        OptionQuery,
+    >;
+
     #[pallet::storage]
     #[pallet::getter(fn next_deal_id)]
     pub type NextDealId<T: Config> = StorageValue<_, DealId, ValueQuery>;
@@ -176,6 +195,8 @@ pub mod pallet {
             amount: BalanceOf<T>,
         },
         DealCancelled { deal_id: DealId },
+        /// Permissionlessly abandoned after the assign + activation timeouts.
+        DealAbandoned { deal_id: DealId },
         DealTerminated { deal_id: DealId },
         DealClosed { deal_id: DealId },
         ShardFaulted { deal_id: DealId, shard_idx: ShardIndex, provider: T::AccountId },
@@ -204,6 +225,10 @@ pub mod pallet {
         InsufficientStake,
         ProviderNotActive,
         BeaconUnavailable,
+        /// The provider let a slot of this deal expire and may not re-accept.
+        ProviderBarred,
+        /// Accept bond could not be reserved.
+        InsufficientBond,
     }
 
     #[pallet::call]
@@ -280,10 +305,16 @@ pub mod pallet {
                 Error::<T>::AlreadyProviding
             );
             ensure!(T::Providers::is_active(&who), Error::<T>::ProviderNotActive);
+            ensure!(
+                !BarredProviders::<T>::contains_key(deal_id, &who),
+                Error::<T>::ProviderBarred
+            );
 
             let per = Self::per_shard_escrow(&deal.params)?;
             T::Providers::note_assignment_started(&who, per)
                 .map_err(|_| Error::<T>::InsufficientStake)?;
+            T::Currency::reserve(&who, T::AcceptBond::get())
+                .map_err(|_| Error::<T>::InsufficientBond)?;
 
             ShardAssignments::<T>::insert(
                 deal_id,
@@ -342,6 +373,8 @@ pub mod pallet {
                 Error::<T>::BadProof
             );
 
+            // Possession proven: the accept bond comes back.
+            T::Currency::unreserve(&who, T::AcceptBond::get());
             a.state = ShardState::Activated;
             a.activated_epoch = current;
             a.claimed_through = current;
@@ -458,6 +491,8 @@ pub mod pallet {
         }
 
         /// Permissionlessly reclaim a shard slot whose activation window lapsed.
+        /// The provider's accept bond is forfeited to the client and the provider
+        /// is barred from accepting any slot of this deal again.
         #[pallet::call_index(4)]
         #[pallet::weight(Weight::from_parts(10_000, 0))]
         pub fn expire_assignment(
@@ -480,8 +515,11 @@ pub mod pallet {
             );
             let per = Self::per_shard_escrow(&deal.params)?;
             T::Providers::note_assignment_ended(&a.provider, per);
+            Self::settle_bond(&a, &deal.client, true);
             ShardAssignments::<T>::remove(deal_id, shard_idx);
             DealProviders::<T>::remove(deal_id, &a.provider);
+            // A provider that squatted a slot may not take it (or another) again.
+            BarredProviders::<T>::insert(deal_id, &a.provider, ());
             Self::deposit_event(Event::AssignmentExpired {
                 deal_id,
                 shard_idx,
@@ -502,12 +540,43 @@ pub mod pallet {
                 Error::<T>::WrongState
             );
             let per = Self::per_shard_escrow(&deal.params)?;
-            Self::release_assignments(deal_id, per);
+            Self::release_assignments(deal_id, per, &deal.client, false);
             T::Currency::unreserve(&deal.client, deal.escrow_remaining);
             deal.escrow_remaining = Zero::zero();
             deal.state = DealState::Cancelled;
             Deals::<T>::insert(deal_id, deal);
             Self::deposit_event(Event::DealCancelled { deal_id });
+            Ok(())
+        }
+
+        /// Permissionlessly abandon a deal that never reached `Active`: once the
+        /// assignment window plus the last possible activation window has passed
+        /// (`current > created + AssignTimeout + 1 + ActivationTimeout`). Releases
+        /// every provider's locked stake, forfeits the accept bond of every slot
+        /// still only `Accepted` to the client, and refunds the client's escrow.
+        #[pallet::call_index(8)]
+        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        pub fn abandon_deal(origin: OriginFor<T>, deal_id: DealId) -> DispatchResult {
+            ensure_signed(origin)?;
+            let mut deal = Deals::<T>::get(deal_id).ok_or(Error::<T>::DealNotFound)?;
+            ensure!(
+                matches!(deal.state, DealState::Listed | DealState::Assigning),
+                Error::<T>::WrongState
+            );
+            let current = T::Epochs::current_epoch();
+            let deadline = deal
+                .created_epoch
+                .saturating_add(T::AssignTimeoutEpochs::get())
+                .saturating_add(1)
+                .saturating_add(T::ActivationTimeoutEpochs::get());
+            ensure!(current > deadline, Error::<T>::TooEarly);
+            let per = Self::per_shard_escrow(&deal.params)?;
+            Self::release_assignments(deal_id, per, &deal.client, true);
+            T::Currency::unreserve(&deal.client, deal.escrow_remaining);
+            deal.escrow_remaining = Zero::zero();
+            deal.state = DealState::Cancelled;
+            Deals::<T>::insert(deal_id, deal);
+            Self::deposit_event(Event::DealAbandoned { deal_id });
             Ok(())
         }
 
@@ -552,9 +621,10 @@ pub mod pallet {
                             deal.escrow_remaining.saturating_sub(payout.saturating_sub(remainder));
                     }
                 }
+                Self::settle_bond(&a, &deal.client, false);
                 T::Providers::note_assignment_ended(&a.provider, per);
             }
-            let _ = DealProviders::<T>::clear_prefix(deal_id, u32::MAX, None);
+            Self::clear_deal_indexes(deal_id);
             T::Currency::unreserve(&deal.client, deal.escrow_remaining);
             deal.escrow_remaining = Zero::zero();
             deal.state = DealState::Cancelled;
@@ -589,7 +659,7 @@ pub mod pallet {
             );
             let per = Self::per_shard_escrow(&deal.params)?;
             let n = deal.params.n as u16;
-            Self::release_assignments(deal_id, per);
+            Self::release_assignments(deal_id, per, &deal.client, false);
             T::Currency::unreserve(&deal.client, deal.escrow_remaining);
             deal.escrow_remaining = Zero::zero();
             deal.state = DealState::Expired;
@@ -631,15 +701,51 @@ pub mod pallet {
             upper
         }
 
+        /// Settle the accept bond of an assignment that is being removed while still
+        /// `Accepted`: forfeit it to `client`, or hand it back to the provider.
+        /// Activated/Faulted assignments hold no bond (returned at activation).
+        fn settle_bond(a: &Assignment<T::AccountId>, client: &T::AccountId, forfeit: bool) {
+            if a.state != ShardState::Accepted {
+                return;
+            }
+            let bond = T::AcceptBond::get();
+            if bond.is_zero() {
+                return;
+            }
+            if forfeit {
+                let _ = T::Currency::repatriate_reserved(
+                    &a.provider,
+                    client,
+                    bond,
+                    BalanceStatus::Free,
+                );
+            } else {
+                T::Currency::unreserve(&a.provider, bond);
+            }
+        }
+
+        /// Clear the per-deal provider indexes (`DealProviders`, `BarredProviders`).
+        fn clear_deal_indexes(deal_id: DealId) {
+            let _ = DealProviders::<T>::clear_prefix(deal_id, u32::MAX, None);
+            let _ = BarredProviders::<T>::clear_prefix(deal_id, u32::MAX, None);
+        }
+
         /// Drain every assignment for a deal (bounded by `n ≤ 64`), releasing the
-        /// provider's locked escrow, and clear the `DealProviders` index.
-        fn release_assignments(deal_id: DealId, per: BalanceOf<T>) {
+        /// provider's locked escrow and settling accept bonds (`forfeit` => to
+        /// `client`), and clear the per-deal provider indexes.
+        fn release_assignments(
+            deal_id: DealId,
+            per: BalanceOf<T>,
+            client: &T::AccountId,
+            forfeit: bool,
+        ) {
             let assignments: Vec<(ShardIndex, Assignment<T::AccountId>)> =
                 ShardAssignments::<T>::drain_prefix(deal_id).collect();
             for (_idx, a) in assignments {
+                Self::settle_bond(&a, client, forfeit);
                 T::Providers::note_assignment_ended(&a.provider, per);
             }
-            let _ = DealProviders::<T>::clear_prefix(deal_id, u32::MAX, None);
+            Self::clear_deal_indexes(deal_id);
         }
     }
 

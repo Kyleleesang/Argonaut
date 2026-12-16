@@ -73,6 +73,7 @@ parameter_types! {
     pub const ActivationTimeout: EpochIndex = 2;
     pub const CloseGrace: EpochIndex = 8;
     pub const CancelFee: EpochIndex = 2;
+    pub const AcceptBondAmt: u128 = 50;
 }
 
 impl pallet_storage_deals::Config for Test {
@@ -86,6 +87,7 @@ impl pallet_storage_deals::Config for Test {
     type ActivationTimeoutEpochs = ActivationTimeout;
     type CloseGraceEpochs = CloseGrace;
     type CancelFeeEpochs = CancelFee;
+    type AcceptBond = AcceptBondAmt;
 }
 
 /// Jump to the first block of epoch `e`.

@@ -9,5 +9,8 @@ pub const ASSIGN_TIMEOUT_EPOCHS: EpochIndex = 4;
 pub const ACTIVATION_TIMEOUT_EPOCHS: EpochIndex = 2;
 /// Grace epochs past `end_epoch` before a deal may be permissionlessly closed.
 pub const CLOSE_GRACE_EPOCHS: EpochIndex = 8;
+/// Bond reserved when a provider accepts a slot (returned on activation,
+/// forfeited to the client on expiry/abandon), in ED multiples.
+pub const ACCEPT_BOND_ED_MULTIPLE: u128 = 2;
 /// Early-termination fee, in epochs of price, per still-Activated shard.
 pub const CANCEL_FEE_EPOCHS: EpochIndex = 2;

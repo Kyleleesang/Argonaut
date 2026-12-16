@@ -407,3 +407,91 @@ fn claim_cursor_advances_only_by_amount_paid() {
         assert_eq!(StorageDeals::deals(0).unwrap().escrow_remaining, 0);
     });
 }
+
+// ── S-4: accept bond, expiry forfeits + bars, permissionless abandon ─────────
+
+fn open_deal_with_one_accept() {
+    Balances::make_free_balance_be(&CLIENT, 100_000);
+    register_provider(1, 1_000);
+    assert_ok!(StorageDeals::create_deal(RuntimeOrigin::signed(CLIENT), make_params(2, 3, 100, 5)));
+    assert_ok!(StorageDeals::accept_shard(RuntimeOrigin::signed(1), 0, 0));
+}
+
+#[test]
+fn accept_reserves_bond_and_activation_returns_it() {
+    new_test_ext().execute_with(|| {
+        open_deal_with_one_accept();
+        // stake hold 1_000 + bond 50 reserved.
+        assert_eq!(Balances::reserved_balance(1), 1_050);
+        go_to_epoch(1);
+        activate(1, 0, 0, 0);
+        assert_eq!(Balances::reserved_balance(1), 1_000);
+    });
+}
+
+#[test]
+fn expiry_forfeits_bond_to_client_and_bars_reaccept() {
+    new_test_ext().execute_with(|| {
+        open_deal_with_one_accept();
+        let client_before = Balances::free_balance(CLIENT);
+        go_to_epoch(4);
+        assert_ok!(StorageDeals::expire_assignment(RuntimeOrigin::signed(7), 0, 0));
+        assert_eq!(Balances::free_balance(CLIENT), client_before + 50);
+        assert_eq!(Balances::reserved_balance(1), 1_000);
+        // Same provider cannot take the slot (or any other) again.
+        assert_noop!(
+            StorageDeals::accept_shard(RuntimeOrigin::signed(1), 0, 0),
+            Error::<Test>::ProviderBarred
+        );
+        assert_noop!(
+            StorageDeals::accept_shard(RuntimeOrigin::signed(1), 0, 1),
+            Error::<Test>::ProviderBarred
+        );
+    });
+}
+
+#[test]
+fn abandon_deal_requires_both_timeouts_then_refunds() {
+    new_test_ext().execute_with(|| {
+        open_deal_with_one_accept();
+        let client_free = Balances::free_balance(CLIENT);
+        // created 0 + assign 4 + 1 + activation 2 = 7: abandon only when current > 7.
+        go_to_epoch(7);
+        assert_noop!(
+            StorageDeals::abandon_deal(RuntimeOrigin::signed(9), 0),
+            Error::<Test>::TooEarly
+        );
+        go_to_epoch(8);
+        assert_ok!(StorageDeals::abandon_deal(RuntimeOrigin::signed(9), 0));
+        assert_eq!(StorageDeals::deals(0).unwrap().state, DealState::Cancelled);
+        assert_eq!(Balances::reserved_balance(CLIENT), 0);
+        // Escrow refunded + the squatter's bond.
+        assert_eq!(Balances::free_balance(CLIENT), client_free + 1_500 + 50);
+        assert_eq!(ProviderRegistry::stake_locked(1), 0);
+        assert!(StorageDeals::assignment(0, 0).is_none());
+        System::assert_has_event(Event::DealAbandoned { deal_id: 0 }.into());
+    });
+}
+
+#[test]
+fn abandon_rejected_for_active_deal() {
+    new_test_ext().execute_with(|| {
+        Balances::make_free_balance_be(&CLIENT, 100_000);
+        for p in 1..=3u64 {
+            register_provider(p, 2_000);
+        }
+        assert_ok!(StorageDeals::create_deal(RuntimeOrigin::signed(CLIENT), make_params(2, 3, 100, 5)));
+        for (p, idx) in [(1u64, 0u16), (2, 1), (3, 2)] {
+            assert_ok!(StorageDeals::accept_shard(RuntimeOrigin::signed(p), 0, idx));
+        }
+        go_to_epoch(1);
+        activate(1, 0, 0, 0);
+        activate(2, 0, 1, 0);
+        activate(3, 0, 2, 0);
+        go_to_epoch(30);
+        assert_noop!(
+            StorageDeals::abandon_deal(RuntimeOrigin::signed(9), 0),
+            Error::<Test>::WrongState
+        );
+    });
+}
