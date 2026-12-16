@@ -190,7 +190,7 @@ impl FalconKeystoreFile {
             return Ok(self.secret_key.clone());
         }
         let passphrase =
-            passphrase.ok_or_else(|| "keystore is encrypted; --passphrase is required".to_string())?;
+            passphrase.ok_or_else(|| "keystore is encrypted; a passphrase is required".to_string())?;
         if self.nonce.len() != 12 {
             return Err("keystore nonce has the wrong length".to_string());
         }
