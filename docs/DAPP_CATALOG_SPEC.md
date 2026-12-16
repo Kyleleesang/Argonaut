@@ -45,8 +45,13 @@ The bridge imports every Substrate block `finalized: true`; the chain has
 no fork-choice ambiguity at the Substrate layer. Two consequences apps
 build on:
 
-1. **UX:** confirmation is a single deterministic event. Point-of-sale and
-   machine-to-machine flows never model "confirmed-but-revertible".
+1. **UX:** confirmation is a single deterministic event. Flows never model
+   "confirmed-but-revertible". (This is a statement about *finality*, not
+   *latency*: with the current equal 1/(m+2) block-type split, the review
+   puts confirmation at roughly 19 minutes and throughput near 0.35 tx/s
+   (DESIGN_REVIEW_2026-09 D-6). Point-of-sale-style flows are therefore
+   **not supported by today's parameters**; they depend on re-tuning the
+   split and on measuring on a multi-machine testnet.)
 2. **Engineering (underrated):** every off-chain component in this catalog
    — daemons, monitors, indexers — processes chain events with a **plain
    monotone block cursor and zero rollback logic**. On a reorging chain,
@@ -59,10 +64,14 @@ produced one per confirmed Prism leader level, whose arrival times vary
 with mining. **Design rule for all apps: durations and deadlines are
 expressed in `pallet_timestamp` time, never block counts** (§3.6).
 
-Throughput: Prism's evaluation (Bagaria et al.) demonstrates ~70k tx/s
-class ordering; Argonaut devnet numbers are TBD and must never be quoted
-until measured (house rule). Apps here are designed to be *correct* at any
-throughput and merely *nicer* at high throughput.
+Throughput: ~~Prism's evaluation (Bagaria et al.) demonstrates ~70k tx/s
+class ordering~~ **struck (D-6):** that figure is the paper's, under
+parameters Argonaut does not use (tx blocks dominant); Argonaut's current
+equal 1/(m+2) split gives ~0.35 tx/s and ~19 min confirmation by the
+review's estimate. No Argonaut throughput or latency number may be quoted
+until measured on a multi-machine testnet (house rule). Apps here are
+designed to be *correct* at any throughput and merely *nicer* at high
+throughput.
 
 ### PQ3 — Native verifiable storage with paid retrieval
 
@@ -196,7 +205,12 @@ Index selection: buyer-chosen uniform randomness is committed as the v1
 default — the buyer has no incentive to grind against themselves, and it
 removes the beacon dependency. Beacon-derived indices (D-spec epoch
 pattern) are reserved for adversarial-buyer contexts (e.g., third-party
-audits where the *sampler* might collude with the seller).
+audits where the *sampler* might collude with the seller). **Caveat
+(S-11):** the epoch beacon is the Substrate block hash a fixed delay
+before the epoch boundary, so the leader miner who produces that block
+knows the value before publishing and can grind it. It is not safe even
+for adversarial-buyer sampling unless the stakes are below what grinding
+costs; see the anti-catalog note in §7.
 
 Scope honesty (normative wording for all app docs): sampling proves
 **integrity** (bytes match the root) with the stated probability. It
@@ -484,7 +498,7 @@ media, model weights. Readers pay through payment channels; providers
 serve only against fresh vouchers; no subscription intermediary.
 
 **Why Argonaut:** this is the app the retrieval gate was designed for
-(guide §9.0). PQ3 end to end, PQ2 for instant-final payment UX.
+(guide §9.0). PQ3 end to end, PQ2 for no-reorg payment finality (not low latency; see PQ2 and D-6).
 
 #### 4.3.1 The two-leg revenue design (and why not revenue-split)
 
@@ -778,8 +792,14 @@ and a client that stops paying (gate returns 402 after ≤1 unpaid stride).
   "file bytes never go on-chain" (§2); if it doesn't fit the control/data
   split it doesn't fit Argonaut.
 - **Randomness-critical apps** (lotteries, casino): chain randomness is
-  dev-grade (E spec §E.7); *blocked, not deferred* until a beacon
-  graduates (D's epoch beacon in production would reopen this).
+  dev-grade (E spec §E.7); *blocked, not deferred*. **D's storage epoch
+  beacon is not a candidate to graduate into general randomness:** it is a
+  block hash, a leader miner knows it before publishing, so it is
+  grindable (review S-11). It is tolerable only for its narrow job
+  (challenge selection, where evading one challenge is worth less than the
+  mining it forfeits, and even that rests on miners being paid, see D-3).
+  General randomness needs an unbiasable source (VDF or drand-style
+  beacon), which does not exist here.
 - **DRM claims:** Press/Relic/Bazaar sell payments + provenance +
   availability; never confidentiality or copy-protection the design
   doesn't have. This sentence is normative for every app's public docs.

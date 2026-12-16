@@ -262,13 +262,18 @@ is in a position to authorize the origin.
 pub enum CheckFalconSignature {
     RegistryMode { sig: FalconSignature, account: AccountId },
     Disabled,   // no-op: used for bootstrap-mode (Signed-preamble) extrinsics
+    Bootstrap { sig: FalconSignature, pk: FalconPublic },   // General-preamble, inline pk (appended last)
 }
 ```
 
 `Disabled` is a pure no-op — bootstrap mode's signature was already checked by the generic
 `Checkable::check` before any extension runs at all, so this extension has nothing left to do for
-that path. This asymmetry matters (§4.9): **only** registry-mode extrinsics ever pass through
-`CheckFalconSignature::validate`'s real logic; bootstrap-mode ones never do.
+that path. This asymmetry matters (§4.9): of the classic `Signed`-preamble extrinsics, none ever
+reach `CheckFalconSignature::validate`'s real logic. The real logic runs for the two
+`General`-preamble variants: `RegistryMode` (key looked up in the registry) and `Bootstrap` (inline
+public key, verified directly; when `AUTO_REGISTER_ON_BOOTSTRAP` is on, `prepare` also registers the
+key best-effort, so the first transaction doubles as registration). The tooling in this repo
+(`falcon-sign`, `submit_transfer`) uses the `Signed`-preamble path.
 
 ### 3.6 Security model: the `dev-signatures` gate
 
@@ -325,7 +330,7 @@ nothing else silently requiring it.
 | Registry-mode tx smaller; rejected in pool if unregistered | ✅ |
 | Weight/size assertion test (registry-mode ≤ 850 bytes) | ✅ real Falcon-512 keypairs, `runtime/src/tests.rs` |
 | wasm build unaffected | ✅ live-verified 2026-07-07 (see §3.6) |
-| Auto-register-on-first-bootstrap-tx (optional) | Not implemented — see §6 |
+| Auto-register-on-first-bootstrap-tx (optional) | Implemented for the `General`-preamble `Bootstrap` variant, gated by `AUTO_REGISTER_ON_BOOTSTRAP` (`runtime/src/extensions.rs`); see §6 |
 
 ---
 
@@ -394,8 +399,9 @@ block actually gets emitted (§4.4). Only that one slot's content, parent, and a
 `f_v`, `f_t`, `f_p` are equal fractions of one shared combined `difficulty` (testnet: an equal
 `1/(m+2)` split). A hash landing in the voter range further divides by `f_v` to pick *which*
 voter chain (`0..m-1`) it mined for. This single shared difficulty threshold is what
-[difficulty retargeting](#410-difficulty-retargeting) adjusts — the three-way split stays fixed
-so retargeting the combined rate never disturbs the intended slot-type ratio.
+[difficulty retargeting](#410-difficulty-retargeting) would adjust if it were live (it is not; the
+threshold is fixed per chain) — the three-way split stays fixed so retargeting the combined rate
+would never disturb the intended slot-type ratio.
 
 ### 4.4 Block validation
 
@@ -624,7 +630,18 @@ it through `PrismBridgeVerifier` (always finalizes, always best — Prism alread
 
 ### 4.10 Difficulty retargeting
 
-A Bitcoin-style rolling-window retarget, entirely client-side:
+> **Status: NOT LIVE.** `Params::retarget_enabled` is `false` and `node/src/service.rs` hardcodes
+> it to `false` (B-11); it is deliberately not a chain-spec knob. Difficulty is fixed for the life
+> of a chain, set from the chain spec's `prismDifficultyShift` property (B-16). The mechanism
+> below exists in code (`DifficultyRetarget` in `primitives/prism`, fed by
+> `PrismChain::observe_for_retarget`) but is gated off, because it retargets from *locally
+> accepted* block timestamps and acceptance order is not consensus: two honest nodes could
+> disagree on the difficulty around a boundary and permanently split on `SortitionMismatch`. The
+> proposed consensus-safe replacement (difficulty as a pure function of the confirmed leader
+> sequence) is specified in [`PRISM_RETARGET_SPEC.md`](./PRISM_RETARGET_SPEC.md) and is not
+> implemented.
+
+What the gated-off mechanism does, for reference:
 
 ```
   every RETARGET_WINDOW (=20) accepted blocks (any slot type -- the COMBINED rate is
@@ -639,8 +656,9 @@ A Bitcoin-style rolling-window retarget, entirely client-side:
   so the voter:tx:proposer ratio is invariant under retargeting.
 ```
 
-The current target persists across restarts (`CURRENT_DIFFICULTY_TARGET` column) — a restarted
-node resumes from wherever retargeting last left off, not `Params::testnet()`'s initial guess.
+The `CURRENT_DIFFICULTY_TARGET` column persists a retargeted target and `PrismChain::with_db`
+restores it on restart. With retargeting off nothing writes it, so the starting difficulty
+(chain-spec `prismDifficultyShift`) is what every node uses.
 
 ### 4.11 Storage, checkpoints, and restart recovery (`client/prism-db`)
 
@@ -651,7 +669,7 @@ actual data model has no equivalent to be "compatible" with):
 ```
  BLOCKS                      full block bodies
  BLOCK_STATUS                per-block status (incl. BlockStatus::Pruned tombstones)
- CURRENT_DIFFICULTY_TARGET   §4.10's persisted retarget state
+ CURRENT_DIFFICULTY_TARGET   §4.10's persisted retarget state (only written when retargeting is enabled; it isn't)
  EMITTED_TX_HASH             durable BuildLedger dedup set (survives pruning of tx bodies)
  CHAIN_CHECKPOINT            periodic snapshot of every in-memory DAG index (§below)
 ```
@@ -696,10 +714,11 @@ mistaking it for genuinely missing.
 | Parameter | Value | Meaning |
 |---|---|---|
 | `m_voter_chains` | 100 | number of parallel voter chains |
-| `target_interval_ms` | 1000 | target combined interval between any of the m+2 slots |
+| `target_interval_ms` | 1000 | target combined interval between any of the m+2 slots (only consumed by the gated-off retarget, §4.10) |
 | `K_DEEP_CONFIRMATION` | 6 | stage-1's k-deep threshold |
 | `MAX_TX_BLOCK_BYTES` | 32 KiB | per tx-block size cap |
-| `RETARGET_WINDOW` | 20 | blocks averaged per retarget decision |
+| `RETARGET_WINDOW` | 20 | blocks averaged per retarget decision (retargeting is not live, §4.10) |
+| `prismDifficultyShift` (chain spec) | 24 (default) | the fixed combined difficulty: target = `U256::MAX >> shift` |
 
 ---
 
@@ -760,13 +779,18 @@ read as more finished than it is:
   optimized until measured to matter.
 - **DAG index CFs are unpopulated beyond the periodic checkpoint** — restart replay cost is
   bounded by the checkpoint interval, not fully O(1).
-- **No docker-compose devnet artifact yet** — the repo's `docker-compose.yml`/`scripts/*.sh` are
-  still unmodified `substrate-node-template` boilerplate.
-- **Auto-register-on-first-bootstrap-tx** turned out to be more involved than originally scoped:
-  `sp_runtime`'s generic `Checkable::check` verifies and then **discards** the bootstrap-mode
-  public key before any `TransactionExtension` runs, so there is no point in the current extension
-  pipeline that ever sees it. Implementing this for real needs a custom
-  `Checkable`/`UncheckedExtrinsic`, not a branch inside `CheckFalconSignature`.
+- **Compose devnet exists, but is not yet an acceptance test.** `docker-compose.yml` runs a
+  3-node devnet (archive node, pruning node, fresh backfilling node) with committed devnet-only
+  node keys under `docker/keys/`. It uses difficulty shift 24, and `node3-data` is a named volume,
+  so a fresh backfill happens only after `docker compose down -v`. Nothing automatically asserts
+  that the nodes confirm and agree (review item O-3). `scripts/init.sh` and
+  `scripts/docker_run.sh` are still substrate-node-template boilerplate.
+- **Difficulty retargeting is not live** (§4.10): difficulty is fixed per chain.
+- **Auto-register-on-first-bootstrap-tx is implemented**, in `CheckFalconSignature::prepare`
+  (`runtime/src/extensions.rs`), gated by the compile-time const `AUTO_REGISTER_ON_BOOTSTRAP`
+  (currently `true`). It applies to the `General`-preamble `Bootstrap` variant only, which carries the inline key through validation, and
+  `prepare` best-effort calls `pallet_falcon_registry::register_key`; a failure (already
+  registered, or the account can't cover the deposit) does not block the underlying call.
 
 ## 7. Where to go next
 

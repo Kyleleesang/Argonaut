@@ -17,20 +17,21 @@ runs entirely client-side, on many parallel chains at once, decoupled from block
 built to scale as the settlement and data layer for a genuinely decentralized internet, not just
 a faster ledger.
 
-It's one machine, built up as a stock Substrate runtime with two working subsystems today and two
-more planned:
+It's one machine, built up as a stock Substrate runtime with three working subsystems today (storage still
+in progress) and one scaffolded:
 
 | Subsystem | What it does | Status |
 |---|---|---|
 | Falcon-512 signatures + registry | Every account signs with a lattice-based, post-quantum signature scheme instead of sr25519/ed25519. An on-chain registry lets repeat senders drop the ~897-byte public key from the wire format. | **Done** — functional, tested, live-verified |
 | Prism consensus | Replaces Aura/GRANDPA with a client-side port of the [Prism](https://arxiv.org/abs/1810.08092) protocol: ~100 parallel voter chains vote on a proposer tree, decoupling transaction throughput from confirmation latency. Substrate becomes a deterministic *output* of Prism, not the consensus engine itself. | **Done** — functional, tested, live-verified |
 | Succinct proof aggregation | Aggregate many transactions' proofs into one succinct proof to shrink long-term chain history. | Scaffolded (`primitives/agg`, `pallets/agg-verify`, `client/aggregator`), not yet built out |
-| Decentralized storage | An [iroh](https://iroh.computer/)-backed data plane with an on-chain control plane (provider registry, deal lifecycle, availability proofs, payment channels). | Specified (`docs/IMPLEMENTATION_D_SPEC.md`), not yet started |
+| Decentralized storage | An [iroh](https://iroh.computer/)-backed data plane with an on-chain control plane (provider registry, deal lifecycle, availability proofs, payment channels). | **In progress** — D1-D3 implemented: four pallets (`provider-registry`, `storage-deals`, `storage-proofs`, `payment-channels`), `client/chain-client`, `client/argonaut-store`, and the `argonaut-provider` daemon (`client/storage-provider`). D4 (shard push / retrieval) is code-complete but only partly live-verified; D5 (repair) not started. See `docs/IMPLEMENTATION_D_PROGRESS.md` |
 
 This README covers building, running, and navigating the repository. For the detailed design
 and as-built behavior of the signature and consensus subsystems, see
 **[`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)**. The remaining two subsystems will get the
-same treatment once they're built out.
+same treatment once they're built out. Storage's spec of record is `docs/IMPLEMENTATION_D_SPEC.md`,
+with open work tracked in `docs/IMPLEMENTATION_D_PROGRESS.md`.
 
 ---
 
@@ -64,8 +65,9 @@ same treatment once they're built out.
 
                     ┌ ─ ─ ─ ─ ─ ─ ─ ─ ─┐         ┌ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ┐
                      Proof aggregation                Decentralized storage
-                     (planned)                          (planned)
-                    └ ─ ─ ─ ─ ─ ─ ─ ─ ─┘         └ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ┘
+                     (scaffolded)                     (pallets + provider
+                    └ ─ ─ ─ ─ ─ ─ ─ ─ ─┘                daemon, in progress)
+                                                   └ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ┘
 ```
 
 The binding architectural rule (see `docs/ARGONAUT_ARCHITECTURE_GUIDE.md` §3.1 and
@@ -101,10 +103,15 @@ Argonaut/
 ├── primitives/
 │   ├── falcon/                    signature types, host functions, dev-signatures gate
 │   ├── prism/                     block types, sortition, Merkle helpers, retargeting
-│   └── agg/                       proof aggregation, scaffolded, not built out yet
+│   ├── agg/                       proof aggregation, scaffolded, not built out yet
+│   └── storage/                   storage types, challenge-selection formulas, bao-proof host fn
 │
 ├── pallets/
 │   ├── falcon-registry/           on-chain Falcon public-key registry
+│   ├── provider-registry/         storage providers (stake, endpoints)
+│   ├── storage-deals/             deal lifecycle and shard assignment
+│   ├── storage-proofs/            epoch beacon, availability challenges
+│   ├── payment-channels/          retrieval payment channels
 │   └── agg-verify/                proof aggregation, scaffolded, not built out yet
 │
 ├── client/                        the Prism consensus engine — entirely client-side
@@ -113,14 +120,21 @@ Argonaut/
 │   ├── prism-miner/                  mining loop / template assembly / sortition
 │   ├── prism-network/                gossip + sync protocol over sc-network
 │   ├── prism-ledger/                 confirmation stages, BuildLedger, restart recovery
+│   ├── argonaut-store/              storage client CLI (encode, deal, fetch)
+│   ├── chain-client/                shared extrinsic/subscription client for storage tooling
+│   ├── storage-provider/            argonaut-provider daemon (iroh push/retrieval, challenge loop)
 │   └── aggregator/                  proof aggregation, scaffolded, not built out yet
 │
 ├── docs/
 │   ├── ARCHITECTURE.md                  detailed design + as-built behavior of the machine
 │   ├── ARGONAUT_ARCHITECTURE_GUIDE.md   original design spec for the whole system
-│   └── IMPLEMENTATION_D_SPEC.md         decentralized storage subsystem's spec (not yet built)
+│   ├── IMPLEMENTATION_D_SPEC.md         decentralized storage subsystem's spec of record
+│   └── IMPLEMENTATION_D_PROGRESS.md     storage: open work, concerns, decisions
 │
-└── scripts/                       devnet helper scripts (currently unmodified template boilerplate)
+├── wallet/                        signer-core (Substrate-free Falcon signing) + signer-wasm
+├── web/                           standalone WebGL frontend (not in the cargo workspace)
+├── docker-compose.yml             3-node devnet (archive, pruning, fresh backfill); see Dockerfile
+└── scripts/                       entrypoint scripts; init.sh/docker_run.sh are template boilerplate
 ```
 
 ---
@@ -199,26 +213,32 @@ curl -s -H "Content-Type: application/json" \
 
 ```sh
 # Generate a Falcon-512 keystore (optionally passphrase-encrypted)
-./target/release/argonaut-node falcon-key generate --output alice.falcon.json
+# (writes <address>.falcon.json into --output-dir, default ".")
+./target/release/argonaut-node falcon-key generate --output-dir .
 
 # Inspect a keystore (prints the derived AccountId)
-./target/release/argonaut-node falcon-key inspect alice.falcon.json
+./target/release/argonaut-node falcon-key inspect <address>.falcon.json
 
 # Sign a payload offline (bootstrap mode)
-./target/release/argonaut-node falcon-sign alice.falcon.json <hex-payload>
+./target/release/argonaut-node falcon-sign <address>.falcon.json --payload-hex <hex-payload>
 ```
 
-Two example binaries build and submit full transactions end to end against a running node:
+Two example binaries (in `node/examples/`) build and submit a `Balances::transfer_keep_alive`
+against a running node over JSON-RPC (they shell out to `curl`):
 
 ```sh
-cargo run --release --example submit_transfer -- alice.falcon.json
-cargo run --release --example submit_transfer_registry -- alice.falcon.json
+# Bootstrap mode, devnet-only: signs with the well-known sr25519 dev account Alice, NOT a Falcon
+# keystore, so it needs the dev-signatures feature. Args: [rpc_url] [value]
+cargo run --release --features dev-signatures --example submit_transfer -- http://127.0.0.1:9944
+
+# Registry mode, real Falcon-512 keystore. Args: <keystore> [passphrase] [rpc_url] [value]
+cargo run --release --example submit_transfer_registry -- <address>.falcon.json
 ```
 
-`submit_transfer` uses bootstrap mode (signature + inline public key, no registry lookup needed).
 `submit_transfer_registry` uses registry mode (signature only, ~850 bytes smaller) — this
-requires the signer's key to already be registered on-chain via a bootstrap-mode
-`falcon_registry::register_key` call first.
+requires the signer's key to already be registered on-chain (a `falcon_registry::register_key`
+call, or the first `Bootstrap`-variant transaction when `AUTO_REGISTER_ON_BOOTSTRAP` applies) and
+funded for the key deposit and fees. Neither example builds that registration transaction itself.
 
 ## Documentation map
 
@@ -230,7 +250,8 @@ requires the signer's key to already be registered on-chain via a bootstrap-mode
   original design spec covering the whole system, including the subsystems not yet built. Useful
   for intent and for their eventual scope.
 - **[`docs/IMPLEMENTATION_D_SPEC.md`](./docs/IMPLEMENTATION_D_SPEC.md)** — the decentralized
-  storage subsystem's detailed spec, ready to build from when its turn comes.
+  storage subsystem's detailed spec; **[`docs/IMPLEMENTATION_D_PROGRESS.md`](./docs/IMPLEMENTATION_D_PROGRESS.md)**
+  tracks what is built, live-verified, and still open.
 
 ## Project conventions worth knowing
 

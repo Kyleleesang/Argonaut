@@ -329,7 +329,7 @@ on new confirmed leader level ℓ:
     for tx { let _ = builder.push(tx); /* skip individual failures */ }
     let block = builder.build()?;
     import_block(BlockImportParams{ finalized: true, .. })
-    embed ℓ and leader hash in the header digest (DigestItem::Other) for auditability
+    embed ℓ and leader hash in the header digest (as `DigestItem::PreRuntime(*b"prsm", ..)`, attached via `with_inherent_digests` before `build()`; `Other`/`post_digests` does not survive a peer's re-execution, see ARCHITECTURE.md §4.9 and `node/src/bridge.rs`)
 ```
 
 ### 3.9 Milestones & acceptance for B
@@ -423,7 +423,7 @@ node tx-pool  ◄─────────────────────
                    ▼
         prism-miner tx-block content ──► PoW+sortition ──► gossip
                    ▼
-        prism-chain: proposer refs it; m voter chains vote; leader confirmed (ε-final, ~seconds)
+        prism-chain: proposer refs it; m voter chains vote; leader confirmed (ε-final; latency is parameter-dependent: the current equal 1/(m+2) block-type split is estimated at ~19 min, see DESIGN_REVIEW_2026-09 D-6. Not "~seconds"; measure before quoting)
                    ▼
         prism-ledger: BuildLedger → ordered txs → Substrate block (instant finality)
                    ▼
@@ -568,6 +568,8 @@ Extrinsics:
 
 **Randomness beacon:** `beacon(e) = leader_block_hash(confirmed_level_at_epoch_start(e) − K_DELAY)` with `K_DELAY = 10` levels, exposed by the Prism bridge as a runtime digest/storage item written when it builds each Substrate block (§3.8 — add `LeaderHashByLevel` to the bridge's digest). Grinding note for the implementer: an adversarial Prism miner influencing a leader hash forfeits/gambles PoW rewards worth far more than any single challenge evasion; acceptable for v1, revisit if deal sizes grow (mitigation path: drand-style external beacon or VDF, out of scope).
 
+> **Note (2026-12, DESIGN_REVIEW_2026-09 D-3 / S-11): the grinding analysis above is currently unsupported.** It assumes Prism miners earn PoW rewards that grinding would forfeit. As built there are none: `SuperHeader` has no payout or version field and fees are burned, so nothing funds honest hash power and nothing is forfeited. The analysis stands only if a reward model is added; the decision and the header change it requires are tracked as D-3 in `docs/PHASE2_DECISIONS.md` (`docs/DESIGN_REVIEW_2026-09_SPEC.md` D-3 has the flaw statement). Separately, the as-built beacon is an epoch-snapshotted Substrate block hash, and a leader miner knows it before publishing, so it is grindable regardless. Do not treat it as general randomness. The text above is kept unrewritten as the original design rationale.
+
 **Challenge selection (deterministic, no on-chain writes needed):** shard (d, i) is challenged in epoch e iff
 `u64::from_le(blake3(beacon(e) ‖ d ‖ i)[..8]) % SELECT_MOD < challenge_rate_factor` — tune so each shard expects `challenge_rate` challenges/day. If selected, the challenged chunk index is `blake3(beacon(e) ‖ d ‖ i ‖ "chunk") % num_chunks(shard)`.
 Providers compute this locally; anyone can compute it to check compliance.
@@ -616,7 +618,7 @@ Components (single tokio process):
 |---|---|---|
 | iroh-blobs pre-1.0 API churn (core iroh is stable 1.0 since 2026-06) | M | Pin exact versions (`iroh =1.0.2`, `iroh-blobs =0.103.0`); all iroh calls behind internal traits (§9.7); upgrade only at milestone boundaries |
 | Outsourced storage (provider keeps shard on S3) | Accepted | Product sells *availability*, not physical locality (§9.1 decision 2); tight proof deadlines make cold storage uneconomic anyway |
-| Beacon grinding by Prism miners | L→M as deal value grows | Documented v1 acceptance + upgrade path (external beacon/VDF) |
+| Beacon grinding by Prism miners | L→M as deal value grows | Documented v1 acceptance + upgrade path (external beacon/VDF). **Caveat:** acceptance assumed miner rewards that don't exist yet (see the §9.5 note, D-3) |
 | Client disappears before shard handoff completes | L | `Assigning` timeouts re-list shards; escrow refund path |
 | Provider loses voucher/counter state | M (provider-level) | fsync-before-serve discipline; on-chain `claimed` is the recovery floor |
 | Illegal content exposure for providers | Policy | Providers see only shard hashes of RS-coded fragments; per-provider deny-list hook in the serving gate; explicit ToS decision left to operator |

@@ -52,3 +52,61 @@ jobs:
 
       - name: Build for benchmarking
         run: cargo check -p argonaut-node --features=runtime-benchmarks --release
+
+  # O-2: the browser signer must keep compiling for wasm32-unknown-unknown
+  # (wallet/signer-wasm's README builds it with exactly this command). It is
+  # Substrate-free, so no system dependencies are needed. The toolchain is
+  # pinned to 1.94.0 to match the Dockerfile's pin (O-1).
+  signer-wasm:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.94.0
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build argonaut-signer-wasm for wasm32-unknown-unknown
+        run: cargo build -p argonaut-signer-wasm --target wasm32-unknown-unknown --release
+
+  # O-2: web/ is a standalone Vite app (not in the cargo workspace). Its
+  # package.json defines only dev/build/preview scripts (no lint or test
+  # script), so the build is the whole check. No .nvmrc or engines field, so
+  # Node 20.
+  web:
+    runs-on: ubuntu-22.04
+
+    defaults:
+      run:
+        working-directory: web
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+  # Placeholder (not enabled): multi-node acceptance. scripts/devnet-acceptance.sh
+  # (review item O-3) is being written separately; enable this once it lands.
+  # It needs the docker image build (~20-40 min), so consider a separate
+  # trigger rather than every push.
+  #
+  # devnet-acceptance:
+  #   runs-on: ubuntu-22.04
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - name: Multi-node devnet acceptance
+  #       run: ./scripts/devnet-acceptance.sh

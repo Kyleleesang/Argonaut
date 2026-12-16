@@ -11,6 +11,8 @@ This file is the tracker for the resulting work. Each item has:
 - rough effort
 - a **Status**
 
+The owner questions for every DECISION item are collected in [PHASE2_DECISIONS.md](./PHASE2_DECISIONS.md).
+
 Items marked **DECISION** change genesis, the block format, or the safety math, so they need the owner's sign-off before implementation (fixplan ground rule 3). Everything else can be implemented directly.
 
 The fixplan's ground rules apply here too: live-verify, commit per item with the ID in the message, and don't trust a piped `cargo test` exit code. See [IMPLEMENTATION_AB_FIXPLAN.md](./IMPLEMENTATION_AB_FIXPLAN.md).
@@ -45,7 +47,7 @@ Three reviewers found this independently.
 3. The bridge builds level N itself. Construction is deterministic, so an honest peer's block has the same hash, and the import returns `AlreadyInChain`. The bridge must therefore import with `import_existing = true`, `finalized = true`, `Custom(true)` so its own derivation promotes the block to best and final.
 4. Consequence: a node follows the chain only by running Prism. There is no trusted "follow via Substrate sync" mode; any such mode would have to be an explicit, documented opt-in.
 
-**Effort:** 1–3 days, plus a multi-node live run. **Status:** OPEN.
+**Effort:** 1–3 days, plus a multi-node live run. **Status:** DONE in 06aaf6a (unit-tested; partial live run 2026-11-05: miners agree on finalized #55; full 3-node + pruning run pending).
 
 ### R-2 — The bridge builds on `best_hash` instead of the block for level − 1 — CRITICAL
 **Flaw:** `build_and_import_block` parents on `client.info().best_hash` (`bridge.rs:213-221`). It never checks that the parent's digest is level − 1, or whether a block for this level already exists. The design silently assumes block number == Prism level.
@@ -60,7 +62,7 @@ Three reviewers found this independently.
 - A failed `build_and_import_block` must not advance past the level (see R-6).
 - **Missing test:** "sync imports N, then the ledger confirms N" must not produce block N+1.
 
-**Effort:** hours, together with R-1. **Status:** OPEN.
+**Effort:** hours, together with R-1. **Status:** DONE in 06aaf6a (unit-tested; partial live run 2026-11-05: miners agree on finalized #55; full 3-node + pruning run pending).
 
 ### R-3 — Merkle proofs aren't bound to a slot index or tree size: one PoW can carry many bodies — CRITICAL
 **Flaw:** `validate_block` (`primitives/prism/src/lib.rs:427-438`) calls `verify_merkle_proof` (`:349-359`), which only checks that the leaf is *somewhere* in the tree. The paper's Alg. 1 returns `parentMT.proof(i)` / `contentMT.proof(i)` for the sortitioned index *i*.
@@ -73,7 +75,7 @@ Three reviewers found this independently.
 - Voter blocks: also require `block.parent == voter_parent`.
 - Honest miners already produce correct proofs (`prism-miner/src/lib.rs:137-140,178-179`), so this is validation-only with no wire change. Leaf/node domain separation is optional, would be a format change, and is deferred.
 
-**Effort:** ½ day plus tests. **Status:** OPEN.
+**Effort:** ½ day plus tests. **Status:** DONE in 06aaf6a (unit-tested; partial live run 2026-11-05: miners agree on finalized #55; full 3-node + pruning run pending).
 
 ### R-4 — No voter-block validity rules; stage-1 keys on each node's first-seen proposer — CRITICAL
 **Flaw:**
@@ -97,7 +99,7 @@ Three reviewers found this independently.
   - Pruning keeps `last_voted_level` at the frontier.
   - Honest miners must already produce votes of this shape; verify that first.
 
-**Effort:** 4a about 1 h; 4b 2–3 days. **Status:** 4b DONE (unit-tested; live-verify pending).
+**Effort:** 4a about 1 h; 4b 2–3 days. **Status:** 4a DONE in 06aaf6a; 4b DONE (unit-tested; live-verify pending).
 
 ### R-5 — Pruning drops the first-seen proposer, not the confirmed leader; BuildLedger skips missing bodies silently — HIGH
 **Flaw:** `prune_confirmed_bodies` (`prism-chain/src/lib.rs:~919`) treats `level_proposer[level]` as the leader. `build_ledger_delta_for_leader` / `expand_proposer_tx_refs` skip missing bodies (`if let Ok(Some(..))`, `prism-ledger/src/lib.rs:245,278`), and the leader timestamp falls back to `unwrap_or(0)` (`:216`).
@@ -109,7 +111,7 @@ Three reviewers found this independently.
 - Pass the confirmed leader per level into `prune`; this keeps the crate boundary, since prism-chain still takes it as a parameter.
 - A missing body that BuildLedger needs is a hard stop: don't advance, and log an error. Never emit a partial delta.
 
-**Effort:** ½ day. **Status:** OPEN.
+**Effort:** ½ day. **Status:** DONE in 06aaf6a (unit-tested; partial live run 2026-11-05: miners agree on finalized #55; full 3-node + pruning run pending).
 
 ### R-6 — Transactions are marked "emitted" before execution, and the mark isn't atomic with the Substrate import — HIGH
 Three reviewers found this independently.
@@ -127,7 +129,7 @@ Three reviewers found this independently.
 - Import failure is fatal to the bridge loop: stop and log, never advance.
 - **Precondition:** confirm the runtime has no replayable bare or unsigned extrinsic path. `ValidateUnsigned` / inherents must not be accepted from ledger transactions.
 
-**Effort:** about 1 day plus a live run. **Status:** OPEN.
+**Effort:** about 1 day plus a live run. **Status:** DONE in 06aaf6a (unit-tested; partial live run 2026-11-05: miners agree on finalized #55; full 3-node + pruning run pending).
 
 ---
 

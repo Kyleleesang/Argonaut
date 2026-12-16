@@ -184,7 +184,7 @@ No new pallets. Three workstreams:
 **1. Benchmarked weights.** The `runtime-benchmarks` feature is scaffolded
 (`define_benchmarks!` covers system/balances/timestamp/falcon-registry).
 Work: write real benchmark bodies for `pallet-falcon-registry` (register /
-deregister / update, worst-case key sizes), run `frame-omni-bencher` against
+deregister, worst-case key sizes; an `update` call is listed in some plans but **does not exist**: `pallet-falcon-registry` has only `register_key` and `deregister_key`. A rotate/update call depends on review item D-10 (key rotation and scheme migration) and can only be benchmarked once that is designed and built), run `frame-omni-bencher` against
 the runtime Wasm on a documented reference machine, commit generated
 `runtime/src/weights/*.rs`, and replace every `WeightInfo = ()`
 (`frame_system`, `pallet_timestamp`, `pallet_transaction_payment`, Falcon
