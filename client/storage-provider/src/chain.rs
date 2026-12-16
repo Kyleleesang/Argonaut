@@ -13,6 +13,7 @@ use argonaut_primitives_storage::{BlobRoot, ChannelId, DealId, EpochIndex, Shard
 use argonaut_runtime::{self as runtime, AccountId, Balance, RuntimeCall};
 use pallet_provider_registry::ProviderInfo;
 use pallet_storage_deals::{Assignment, Deal};
+use pallet_storage_proofs::EpochBits;
 use rand_core::{CryptoRng, RngCore};
 use sp_core::bounded::BoundedVec;
 use std::sync::Arc;
@@ -87,6 +88,8 @@ impl ChainHandle {
 
     // ── storage-deals ───────────────────────────────────────────────────
 
+    /// `None` means the deal is finished or never existed: the pallet DELETES
+    /// a deal on cancel/abandon/terminate/close.
     pub async fn deal(&self, deal_id: DealId) -> Result<Option<Deal<AccountId, Balance>>, ClientError> {
         let key = map_key("StorageDeals", "Deals", Hasher::Blake2_128Concat, &deal_id);
         self.c().await.read_storage(&key).await
@@ -175,6 +178,31 @@ impl ChainHandle {
         self.c().await.submit_call(call, mode, signing_key, signer_account, rng).await
     }
 
+    /// The `EpochBits` ring bitmap stored under `item` (`ProofRecord`,
+    /// `MissRecord` or `Misses`) for `(deal, shard)`. These are `ValueQuery`
+    /// maps keyed by the tuple `(DealId, ShardIndex)` (Blake2_128Concat), so a
+    /// missing entry is the default (empty) bitmap.
+    async fn epoch_bits(
+        &self,
+        item: &str,
+        deal_id: DealId,
+        shard_idx: ShardIndex,
+    ) -> Result<EpochBits, ClientError> {
+        let key = map_key("StorageProofs", item, Hasher::Blake2_128Concat, &(deal_id, shard_idx));
+        Ok(self.c().await.read_storage::<EpochBits>(&key).await?.unwrap_or_default())
+    }
+
+    /// Epochs with an accepted proof for `(deal, shard)` (ring bitmap of the
+    /// last `EPOCH_BITS_SPAN` epochs; older epochs read as absent).
+    pub async fn proof_bits(&self, deal_id: DealId, shard_idx: ShardIndex) -> Result<EpochBits, ClientError> {
+        self.epoch_bits("ProofRecord", deal_id, shard_idx).await
+    }
+
+    /// Epochs with an already-reported miss for `(deal, shard)`.
+    pub async fn miss_bits(&self, deal_id: DealId, shard_idx: ShardIndex) -> Result<EpochBits, ClientError> {
+        self.epoch_bits("MissRecord", deal_id, shard_idx).await
+    }
+
     /// `true` iff a proof for `(deal, shard, epoch)` is already recorded
     /// on-chain. `submit_proof`'s dispatch errors (`AlreadyProven`,
     /// `EpochOutOfWindow`, ...) surface only at inclusion, never from
@@ -186,15 +214,7 @@ impl ChainHandle {
         shard_idx: ShardIndex,
         epoch: EpochIndex,
     ) -> Result<bool, ClientError> {
-        let key = double_map_key(
-            "StorageProofs",
-            "ProofRecord",
-            Hasher::Blake2_128Concat,
-            &(deal_id, shard_idx),
-            Hasher::Twox64Concat,
-            &epoch,
-        );
-        Ok(self.c().await.read_storage::<()>(&key).await?.is_some())
+        Ok(self.proof_bits(deal_id, shard_idx).await?.contains(epoch))
     }
 
     /// One page of raw `StorageDeals::ShardAssignments` keys after
@@ -215,15 +235,7 @@ impl ChainHandle {
         shard_idx: ShardIndex,
         epoch: EpochIndex,
     ) -> Result<bool, ClientError> {
-        let key = double_map_key(
-            "StorageProofs",
-            "MissRecord",
-            Hasher::Blake2_128Concat,
-            &(deal_id, shard_idx),
-            Hasher::Twox64Concat,
-            &epoch,
-        );
-        Ok(self.c().await.read_storage::<()>(&key).await?.is_some())
+        Ok(self.miss_bits(deal_id, shard_idx).await?.contains(epoch))
     }
 
     /// Permissionless `report_missed` (storage-proofs D.6.4). Preconditions
@@ -275,11 +287,9 @@ impl ChainHandle {
         self.c().await.read_storage(&key).await
     }
 
-    /// Settle the freshest voucher for `channel_id`.
-    /// TODO(S-6 pallet change): `settle` is being changed to pay
-    /// `min(cumulative, deposit) - claimed` with a two-phase close; revisit
-    /// this signature (and the `BadVoucher` handling in `settler.rs`) once
-    /// the pallet lands.
+    /// Settle the freshest voucher for `channel_id`. The pallet pays
+    /// `min(cumulative, deposit) - claimed` (a voucher above the deposit is
+    /// fine; `NothingToSettle` once the deposit is exhausted).
     #[allow(clippy::too_many_arguments)]
     pub async fn settle_channel(
         &self,
