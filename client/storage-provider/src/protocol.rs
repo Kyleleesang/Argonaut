@@ -23,23 +23,16 @@
 //! verification is a real improvement (catches corruption before the whole
 //! transfer completes) left for a later pass.
 //!
-//! **Known gap, not a silent one: `RetrievalHandler` does not verify
-//! `RetrievalRequest::sig` at all.** It checks that the claimed
-//! `voucher.cumulative` covers strides served so far (the metering logic),
-//! but never confirms the signature is real or belongs to the channel's
-//! actual `from` account -- so as implemented, anyone who knows a
-//! `channel_id` and sends an unsigned/garbage `sig` with a big enough
-//! `cumulative` gets served for free (the metering mechanism works; the
-//! authentication of *who* is paying does not exist yet). Fixing this needs
-//! the provider to resolve the channel's `from` account and Falcon key
-//! on-chain (mirroring `pallet_payment_channels::settle`'s own inline-pk /
-//! registry-lookup resolution) before verifying via
-//! `falcon_crypto::verify` -- a real, bounded addition (a second small
-//! chain-backed authority trait, parallel to `ShardAuthority`), just not
-//! done in this pass. Do not treat this protocol as production-safe until
-//! it is.
+//! S-6: `RetrievalHandler` authenticates every request against chain state
+//! (`channel_auth::check_voucher`: channel exists, pays this provider, not
+//! expired, voucher within the deposit, Falcon signature valid under the
+//! payer's registered key) and durably records the best voucher per channel
+//! (`vouchers::VoucherStore`) before serving, so `settler.rs` can collect it.
 
 use crate::blobs::BlobStore;
+use crate::channel_auth::{check_voucher, falcon_verify_voucher, ChannelAuthority, VoucherVerdict};
+use crate::vouchers::VoucherStore;
+use argonaut_runtime::AccountId;
 use argonaut_primitives_storage::{
     BlobRoot, RetrievalRequest, RetrievalResponse, ShardPushRequest, ShardPushResponse,
     VOUCHER_STRIDE,
@@ -170,14 +163,23 @@ impl<S: BlobStore + 'static> std::fmt::Debug for RetrievalHandler<S> {
 pub struct RetrievalHandler<S: BlobStore + 'static> {
     store: Arc<S>,
     price_per_stride: u128,
+    me: AccountId,
+    channels: Arc<dyn ChannelAuthority>,
+    vouchers: Arc<VoucherStore>,
     /// Bytes served so far, per channel, for the lifetime of this process.
     /// Deliberately in-memory only -- see module doc.
     served: Arc<Mutex<HashMap<u64, u64>>>,
 }
 
 impl<S: BlobStore + 'static> RetrievalHandler<S> {
-    pub fn new(store: Arc<S>, price_per_stride: u128) -> Self {
-        Self { store, price_per_stride, served: Arc::new(Mutex::new(HashMap::new())) }
+    pub fn new(
+        store: Arc<S>,
+        price_per_stride: u128,
+        me: AccountId,
+        channels: Arc<dyn ChannelAuthority>,
+        vouchers: Arc<VoucherStore>,
+    ) -> Self {
+        Self { store, price_per_stride, me, channels, vouchers, served: Arc::new(Mutex::new(HashMap::new())) }
     }
 
     /// `Ok(strides_after_this_request)` if `voucher.cumulative` covers every
@@ -197,6 +199,39 @@ impl<S: BlobStore + 'static> RetrievalHandler<S> {
     }
 }
 
+impl<S: BlobStore + 'static> RetrievalHandler<S> {
+    /// Authenticate, persist the voucher, meter, then serve one stride.
+    async fn respond(&self, req: &RetrievalRequest, length: u32) -> RetrievalResponse {
+        if req.voucher.channel_id != req.channel_id {
+            return RetrievalResponse::PaymentRequired;
+        }
+        let view = self.channels.view(req.channel_id).await;
+        let verdict = check_voucher(view.as_ref(), &self.me, &req.voucher, |pk, v| {
+            falcon_verify_voucher(pk, v, &req.sig)
+        });
+        if verdict != VoucherVerdict::Valid {
+            log::debug!("retrieval refused on channel {}: {verdict:?}", req.channel_id);
+            return RetrievalResponse::PaymentRequired;
+        }
+        // Durable before we serve against it: a crash must not lose a voucher
+        // the client has already been served for.
+        if let Err(e) = self.vouchers.record(req.voucher.clone(), req.sig.clone()) {
+            log::error!("failed to persist voucher for channel {}: {e}", req.channel_id);
+            return RetrievalResponse::PaymentRequired;
+        }
+        if self.check_and_reserve_stride(req.channel_id, req.voucher.cumulative).is_err() {
+            return RetrievalResponse::PaymentRequired;
+        }
+        match self.store.read_range(&req.root, req.offset, length).await {
+            Ok(bytes) => RetrievalResponse::Data(bytes),
+            Err(e) => {
+                log::warn!("retrieval read_range failure: {e:#}");
+                RetrievalResponse::NoSuchBlob
+            }
+        }
+    }
+}
+
 impl<S: BlobStore + 'static> ProtocolHandler for RetrievalHandler<S> {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let (mut send, mut recv) = connection.accept_bi().await?;
@@ -210,22 +245,7 @@ impl<S: BlobStore + 'static> ProtocolHandler for RetrievalHandler<S> {
             let req = RetrievalRequest::decode(&mut &msg[..]).map_err(AcceptError::from_err)?;
             let length = req.length.min(VOUCHER_STRIDE as u32);
 
-            let response = if self
-                .check_and_reserve_stride(req.channel_id, req.voucher.cumulative)
-                .is_err()
-            {
-                RetrievalResponse::PaymentRequired
-            } else if req.voucher.channel_id != req.channel_id {
-                RetrievalResponse::PaymentRequired
-            } else {
-                match self.store.read_range(&req.root, req.offset, length).await {
-                    Ok(bytes) => RetrievalResponse::Data(bytes),
-                    Err(e) => {
-                        log::warn!("retrieval read_range failure: {e:#}");
-                        RetrievalResponse::NoSuchBlob
-                    }
-                }
-            };
+            let response = self.respond(&req, length).await;
 
             write_msg(&mut send, &response.encode())
                 .await

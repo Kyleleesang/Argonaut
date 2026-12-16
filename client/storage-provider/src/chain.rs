@@ -297,6 +297,11 @@ impl ChainHandle {
         Ok((number / epoch_duration_blocks) as EpochIndex)
     }
 
+    /// Finalized head's block number.
+    pub async fn finalized_number(&self) -> Result<u64, ClientError> {
+        Ok(self.c().await.finalized_head().await?.1)
+    }
+
     pub async fn account_nonce(&self, account: &AccountId) -> Result<u32, ClientError> {
         self.c().await.account_nonce(account).await
     }

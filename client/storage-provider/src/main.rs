@@ -17,6 +17,9 @@ use argonaut_runtime::AccountId;
 use argonaut_signer_core::keystore::FalconKeystoreFile;
 use argonaut_storage_provider::blobs::{BlobStore, DiskBlobStore};
 use argonaut_storage_provider::chain::ChainHandle;
+use argonaut_storage_provider::channel_auth::ChainChannelAuthority;
+use argonaut_storage_provider::settler::Settler;
+use argonaut_storage_provider::vouchers::VoucherStore;
 use argonaut_storage_provider::protocol::{
     RetrievalHandler, ShardAuthority, ShardPushHandler, RETRIEVAL_ALPN, SHARD_PUSH_ALPN,
 };
@@ -115,6 +118,10 @@ struct RunArgs {
     epoch_duration_blocks: u64,
     #[arg(long, default_value_t = 5)]
     poll_interval_secs: u64,
+    /// How often to sweep the best stored voucher of each channel on-chain
+    /// with `payment-channels::settle`.
+    #[arg(long, default_value_t = 60)]
+    settle_interval_secs: u64,
 }
 
 fn parse_assignment(s: &str) -> Result<(DealId, ShardIndex), String> {
@@ -277,7 +284,10 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     // submissions internally, so concurrent loops can't reuse a nonce).
     let authority = Arc::new(ChainBackedAuthority { chain: chain.clone(), me: account.clone() });
     let shard_push = ShardPushHandler::new(blobs.clone(), authority);
-    let retrieval = RetrievalHandler::new(blobs.clone(), args.price_per_stride);
+    let vouchers = Arc::new(VoucherStore::open(args.data_dir.join("vouchers"))?);
+    let channels = Arc::new(ChainChannelAuthority::new(chain.clone(), Duration::from_secs(6)));
+    let retrieval =
+        RetrievalHandler::new(blobs.clone(), args.price_per_stride, account.clone(), channels, vouchers.clone());
     let router = Router::builder(endpoint)
         .accept(SHARD_PUSH_ALPN, shard_push)
         .accept(RETRIEVAL_ALPN, retrieval)
@@ -289,6 +299,16 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         .into_iter()
         .map(|(deal_id, shard_idx)| HeldAssignment { deal_id, shard_idx })
         .collect();
+
+    let settler = Settler {
+        chain: chain.clone(),
+        vouchers,
+        signer_account: account.clone(),
+        signing_key: signing_key.clone(),
+        interval: Duration::from_secs(args.settle_interval_secs),
+        resubmit_after: 30,
+    };
+    tokio::spawn(async move { settler.run_forever().await });
 
     let responder = Responder {
         chain: chain.clone(),
