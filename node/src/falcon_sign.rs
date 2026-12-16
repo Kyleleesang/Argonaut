@@ -16,6 +16,7 @@
 //! (`wallet/signer-wasm`); this module is the clap shell + file I/O.
 
 use argonaut_signer_core::{keystore::FalconKeystoreFile, sign_bootstrap};
+use crate::passphrase::PassphraseArgs;
 use clap::Parser;
 use rand_core::OsRng;
 use std::path::PathBuf;
@@ -25,9 +26,10 @@ pub struct FalconSignCmd {
     /// Path to a `.falcon.json` keystore file (see `falcon-key generate`).
     pub keystore_path: PathBuf,
 
-    /// Passphrase to decrypt the keystore, if it was written with one.
-    #[arg(long)]
-    pub passphrase: Option<String>,
+    /// Where to get the keystore passphrase (an encrypted keystore with no
+    /// source given prompts on the terminal).
+    #[command(flatten)]
+    pub passphrase: PassphraseArgs,
 
     /// Hex-encoded payload to sign -- typically the SCALE encoding of
     /// `(call, extra, additional_signed_data)`, matching what `Checkable::check`
@@ -40,7 +42,8 @@ impl FalconSignCmd {
     pub fn run(&self) -> Result<(), String> {
         let json = std::fs::read_to_string(&self.keystore_path).map_err(|e| e.to_string())?;
         let file: FalconKeystoreFile = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-        let sign_key = file.open(self.passphrase.as_deref())?;
+        let passphrase = self.passphrase.resolve_for_open(file.encrypted)?;
+        let sign_key = file.open(passphrase.as_deref())?;
 
         let payload = hex::decode(self.payload_hex.trim_start_matches("0x"))
             .map_err(|e| format!("invalid --payload-hex: {e}"))?;

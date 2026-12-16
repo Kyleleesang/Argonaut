@@ -11,6 +11,7 @@ mod cli;
 mod command;
 mod falcon_sign;
 mod keygen;
+mod passphrase;
 mod rpc;
 
 fn main() -> sc_cli::Result<()> {

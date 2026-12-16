@@ -77,9 +77,28 @@ pub mod opaque {
 
 // ── Runtime version ───────────────────────────────────────────────────────────
 
+#[cfg(not(feature = "dev-signatures"))]
 #[sp_version::runtime_version]
 pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("argonaut"),
+    impl_name: Cow::Borrowed("argonaut"),
+    authoring_version: 1,
+    spec_version: 100,
+    impl_version: 1,
+    apis: RUNTIME_API_VERSIONS,
+    transaction_version: 1,
+    system_version: 1,
+};
+
+// W-2: `substrate-wasm-builder` mirrors the native build's active features into
+// the wasm build, so `--features dev-signatures` DOES embed an sr25519-accepting
+// wasm. Give it a different `spec_name` so it can never be mistaken for (or
+// swapped in via `set_code` onto) a production-signature chain. The proc-macro
+// needs a string literal, hence two cfg'd copies; keep both in sync.
+#[cfg(feature = "dev-signatures")]
+#[sp_version::runtime_version]
+pub const VERSION: RuntimeVersion = RuntimeVersion {
+    spec_name: Cow::Borrowed("argonaut-dev"),
     impl_name: Cow::Borrowed("argonaut"),
     authoring_version: 1,
     spec_version: 100,
@@ -215,6 +234,7 @@ pub const FALCON_KEY_DEPOSIT: Balance = 1 * EXISTENTIAL_DEPOSIT;
 
 impl pallet_falcon_registry::Config for Runtime {
     type RuntimeEvent = RuntimeEvent;
+    type RuntimeHoldReason = RuntimeHoldReason;
     type Currency = Balances;
     type KeyDeposit = ConstU128<FALCON_KEY_DEPOSIT>;
 }

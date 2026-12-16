@@ -13,6 +13,8 @@ sp-runtime = { workspace = true }
 sp-runtime-interface = { git = "https://github.com/paritytech/polkadot-sdk", branch = "stable2412", default-features = false }
 blake3 = { workspace = true }
 fn-dsa-vrfy = { workspace = true, optional = true }
+# Only for the `no_avx2` differential-test feature below.
+fn-dsa-comm = { version = "0.2", default-features = false, optional = true }
 
 [dev-dependencies]
 fn-dsa = { workspace = true }
@@ -21,6 +23,9 @@ rand_chacha = "0.3"
 
 [features]
 default = ["std"]
+# Force the verifier onto fn-dsa's portable (non-AVX2) path; fn-dsa-vrfy and
+# fn-dsa-comm each need the flag (see scripts/ci-fndsa-differential.sh).
+no_avx2 = ["fn-dsa-vrfy?/no_avx2", "dep:fn-dsa-comm", "fn-dsa-comm/no_avx2"]
 std = [
     "parity-scale-codec/std",
     "scale-info/std",
@@ -31,12 +36,9 @@ std = [
     "blake3/std",
 ]
 # Dev-only escape hatch (sr25519 bootstrap signing, e.g. `//Alice`-style dev
-# accounts). Deliberately independent of `std`/`default` -- see the doc
-# comment on `ArgonautSignature::Sr25519`. `runtime/build.rs`'s
-# `WasmBuilder` runs the wasm build as a fully separate `--no-default-
-# features` cargo invocation with no explicit feature-forwarding, so this
-# feature reaches the wasm blob only if `runtime/Cargo.toml`'s own
-# `dev-signatures` feature is threaded there explicitly -- it isn't, by
-# design (see runtime/Cargo.toml). Native crates (node tooling, chain specs,
-# benchmarking) opt in directly.
+# accounts). Independent of `std`/`default`, but it is forwarded to the wasm
+# build whenever the runtime is built with its own `dev-signatures` feature
+# (`substrate-wasm-builder` mirrors native features into the wasm build), so an
+# `--features dev-signatures` node embeds an sr25519-accepting runtime. The
+# runtime renames itself `argonaut-dev` in that case. Never use for production.
 dev-signatures = []

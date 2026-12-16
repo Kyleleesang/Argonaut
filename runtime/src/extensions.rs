@@ -25,9 +25,16 @@
 //! origin starts as `RawOrigin::None`, and every extension after this one
 //! (`CheckNonce`, `CheckNonZeroSender`, …) expects an already-authorized signer.
 
-use crate::{AccountId, Runtime, RuntimeCall, RuntimeOrigin};
-use argonaut_primitives_falcon::{blake3_hash, falcon_crypto, FalconPublic, FalconSignature};
-use frame_support::{traits::OriginTrait, weights::Weight};
+use crate::{AccountId, Balances, Runtime, RuntimeCall, RuntimeOrigin, FALCON_KEY_DEPOSIT};
+use argonaut_primitives_falcon::{blake3_hash, falcon_crypto, pk_hash, FalconPublic, FalconSignature};
+use frame_support::{
+    traits::{
+        fungible::Inspect,
+        tokens::{Fortitude, Preservation},
+        OriginTrait,
+    },
+    weights::Weight,
+};
 use parity_scale_codec::{Decode, Encode};
 use pallet_falcon_registry::KeyProvider;
 use scale_info::TypeInfo;
@@ -48,6 +55,27 @@ use sp_runtime::{
 /// sets it per policy. (A compile-time const is the whole config surface — a
 /// boolean policy needs no pallet plumbing.)
 pub const AUTO_REGISTER_ON_BOOTSTRAP: bool = true;
+
+/// W-3: can `account` pay the registration deposit *and* the (tip-less) fee? The
+/// fee is withdrawn by a later extension after our `prepare` has already held
+/// the deposit, so a tx that could pay its fee but not fee + deposit would
+/// otherwise pass the pool and then fail at apply. Used both in `validate` (so
+/// such a tx is simply not an auto-registration candidate and stays valid) and
+/// re-checked in `prepare`. Any tip is not accounted for here; a tip larger
+/// than the headroom above `deposit + fee` can still fail the fee withdrawal.
+fn can_afford_registration(
+    account: &AccountId,
+    info: &DispatchInfoOf<RuntimeCall>,
+    len: usize,
+) -> bool {
+    let fee = pallet_transaction_payment::Pallet::<Runtime>::compute_fee(len as u32, info, 0);
+    let needed = FALCON_KEY_DEPOSIT.saturating_add(fee);
+    <Balances as Inspect<AccountId>>::reducible_balance(
+        account,
+        Preservation::Preserve,
+        Fortitude::Polite,
+    ) >= needed
+}
 
 /// Registry-/bootstrap-mode signature check for `General` (unsigned-with-extension)
 /// extrinsics.
@@ -101,8 +129,8 @@ impl TransactionExtension<RuntimeCall> for CheckFalconSignature {
         &self,
         mut origin: RuntimeOrigin,
         _call: &RuntimeCall,
-        _info: &DispatchInfoOf<RuntimeCall>,
-        _len: usize,
+        info: &DispatchInfoOf<RuntimeCall>,
+        len: usize,
         _self_implicit: Self::Implicit,
         inherited_implication: &impl Implication,
         _source: TransactionSource,
@@ -135,13 +163,19 @@ impl TransactionExtension<RuntimeCall> for CheckFalconSignature {
                 }
                 // The account is `blake3(pk)`; the inline key proves ownership itself
                 // (no registry lookup needed).
-                let account = AccountId::from(falcon_crypto::pk_hash(&pk.0));
+                let account = AccountId::from(pk_hash(&pk.0));
                 let msg_hash = inherited_implication.using_encoded(blake3_hash);
                 if !falcon_crypto::verify(&sig.0, &msg_hash, &pk.0) {
                     return Err(InvalidTransaction::BadProof.into());
                 }
                 origin.set_caller_from_signed(account.clone());
-                Ok((ValidTransaction::default(), Some((account, pk.clone())), origin))
+                // W-3: only a candidate for auto-registration if the account has not
+                // opted out via `deregister_key` and can afford deposit + fee.
+                let candidate = AUTO_REGISTER_ON_BOOTSTRAP &&
+                    pallet_falcon_registry::Pallet::<Runtime>::can_auto_register(&account) &&
+                    can_afford_registration(&account, info, len);
+                let val = if candidate { Some((account, pk.clone())) } else { None };
+                Ok((ValidTransaction::default(), val, origin))
             }
         }
     }
@@ -151,8 +185,8 @@ impl TransactionExtension<RuntimeCall> for CheckFalconSignature {
         val: Self::Val,
         _origin: &RuntimeOrigin,
         _call: &RuntimeCall,
-        _info: &DispatchInfoOf<RuntimeCall>,
-        _len: usize,
+        info: &DispatchInfoOf<RuntimeCall>,
+        len: usize,
     ) -> Result<Self::Pre, TransactionValidityError> {
         // §2.3 auto-registration: the first bootstrap tx doubles as registration.
         // Runs only in block execution (not pool validation), so the write persists
@@ -161,10 +195,12 @@ impl TransactionExtension<RuntimeCall> for CheckFalconSignature {
         // still dispatches (registration is a convenience, not a precondition).
         if AUTO_REGISTER_ON_BOOTSTRAP {
             if let Some((account, pk)) = val {
-                let _ = pallet_falcon_registry::Pallet::<Runtime>::register_key(
-                    RuntimeOrigin::signed(account),
-                    pk,
-                );
+                // Re-check at apply time: the balance may have changed since the
+                // pool validated this tx. Skipping is silent and harmless; what
+                // must never happen is registration starving the fee.
+                if can_afford_registration(&account, info, len) {
+                    let _ = pallet_falcon_registry::Pallet::<Runtime>::auto_register(account, pk);
+                }
             }
         }
         Ok(())

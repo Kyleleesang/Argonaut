@@ -11,6 +11,8 @@ name = "argonaut-node"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+# W-8: terminal passphrase prompt (already in the lockfile via sc-cli).
+rpassword = "7"
 futures = "0.3"
 tokio = { version = "1", features = ["time", "sync"] }
 
@@ -92,11 +94,12 @@ runtime-benchmarks = [
 	"sp-runtime/runtime-benchmarks",
 ]
 try-runtime = ["argonaut-runtime/try-runtime"]
-# A-1: off by default so a plain `cargo build --release` (and therefore the
-# production wasm blob -- substrate-wasm-builder mirrors whatever features
-# are active on argonaut-runtime's own native build into the wasm build it
-# spawns) never activates sr25519. Only `node/src/benchmarking.rs` (gated,
-# main.rs/lib.rs) and the `submit_transfer` example need this explicitly.
+# A-1: off by default, so a plain `cargo build --release` produces the
+# production wasm (no sr25519). Enabling it is NOT inert for the wasm:
+# substrate-wasm-builder mirrors it into the embedded runtime, which then
+# accepts sr25519 and reports spec_name "argonaut-dev" (W-2). Needed only by
+# `node/src/benchmarking.rs` (gated, main.rs/lib.rs) and the `submit_transfer`
+# example. Genesis accounts are Falcon dev keys and do not need this feature.
 dev-signatures = ["argonaut-runtime/dev-signatures", "argonaut-primitives-falcon/dev-signatures"]
 
 [[example]]

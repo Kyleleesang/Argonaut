@@ -1,5 +1,5 @@
 use crate as pallet_falcon_registry;
-use frame_support::{derive_impl, traits::ConstU128};
+use frame_support::{derive_impl, parameter_types, traits::ConstU128};
 use sp_core::crypto::AccountId32;
 use sp_runtime::BuildStorage;
 
@@ -31,10 +31,16 @@ impl pallet_balances::Config for Test {
     type ExistentialDeposit = ConstU128<1>;
 }
 
+parameter_types! {
+    /// Settable so tests can change the deposit between register and deregister.
+    pub static KeyDepositAmount: u128 = 100;
+}
+
 impl pallet_falcon_registry::Config for Test {
     type RuntimeEvent = RuntimeEvent;
+    type RuntimeHoldReason = RuntimeHoldReason;
     type Currency = Balances;
-    type KeyDeposit = ConstU128<100>;
+    type KeyDeposit = KeyDepositAmount;
 }
 
 // Bootstrap-mode AccountIds are derived from `blake3(pk)`, so tests fund whichever

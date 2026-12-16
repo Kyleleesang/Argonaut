@@ -1,6 +1,6 @@
 use argonaut_runtime::{AccountId, WASM_BINARY};
 use sc_service::ChainType;
-use sp_core::{sr25519, Pair, Public};
+use sp_core::{Pair, Public};
 
 pub type ChainSpec = sc_chain_spec::GenericChainSpec;
 
@@ -218,7 +218,9 @@ pub fn get_from_seed<TPublic: Public>(seed: &str) -> <TPublic::Pair as Pair>::Pu
         .public()
 }
 
-/// Derives a dev account's `AccountId` via `sp_core`'s own
+/// Legacy sr25519 helper, no longer used for genesis (W-2: the default wasm
+/// cannot verify sr25519, so sr25519-only endowments were unspendable). Kept
+/// for `dev-signatures` tooling. Derives a dev account's `AccountId` via `sp_core`'s own
 /// `AccountId32: From<sr25519::Public>` conversion -- deliberately NOT
 /// through `ArgonautSigner`/`ArgonautSignature::Sr25519`, which requires the
 /// `dev-signatures` Cargo feature. Chain-spec account derivation doesn't
@@ -238,6 +240,18 @@ where
     AccountId::from(get_from_seed::<TPublic>(seed))
 }
 
+/// W-2: genesis accounts are deterministic dev *Falcon* accounts
+/// (`argonaut_signer_core::dev_keypair`), so the default production-shaped wasm
+/// -- which rejects sr25519 -- can actually spend the endowments and use sudo.
+/// Same derivation the runtime uses: `AccountId = blake3(falcon public key)`.
+/// The secrets are public (`argonaut-node falcon-key generate --dev-seed
+/// alice` reproduces the keystore); devnet only.
+pub fn dev_account(name: &str) -> AccountId {
+    AccountId::from(argonaut_signer_core::account_id(
+        &argonaut_signer_core::dev_keypair(name).verifying_key,
+    ))
+}
+
 pub fn development_config() -> Result<ChainSpec, String> {
     Ok(ChainSpec::builder(
         WASM_BINARY.ok_or_else(|| "Development wasm not available".to_string())?,
@@ -248,12 +262,12 @@ pub fn development_config() -> Result<ChainSpec, String> {
     .with_chain_type(ChainType::Development)
     .with_properties(prism_properties())
     .with_genesis_config_patch(testnet_genesis(
-        get_account_id_from_seed::<sr25519::Public>("Alice"),
+        dev_account("Alice"),
         vec![
-            get_account_id_from_seed::<sr25519::Public>("Alice"),
-            get_account_id_from_seed::<sr25519::Public>("Bob"),
-            get_account_id_from_seed::<sr25519::Public>("Alice//stash"),
-            get_account_id_from_seed::<sr25519::Public>("Bob//stash"),
+            dev_account("Alice"),
+            dev_account("Bob"),
+            dev_account("Alice//stash"),
+            dev_account("Bob//stash"),
         ],
     ))
     .build())
@@ -269,20 +283,20 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
     .with_chain_type(ChainType::Local)
     .with_properties(prism_properties())
     .with_genesis_config_patch(testnet_genesis(
-        get_account_id_from_seed::<sr25519::Public>("Alice"),
+        dev_account("Alice"),
         vec![
-            get_account_id_from_seed::<sr25519::Public>("Alice"),
-            get_account_id_from_seed::<sr25519::Public>("Bob"),
-            get_account_id_from_seed::<sr25519::Public>("Charlie"),
-            get_account_id_from_seed::<sr25519::Public>("Dave"),
-            get_account_id_from_seed::<sr25519::Public>("Eve"),
-            get_account_id_from_seed::<sr25519::Public>("Ferdie"),
-            get_account_id_from_seed::<sr25519::Public>("Alice//stash"),
-            get_account_id_from_seed::<sr25519::Public>("Bob//stash"),
-            get_account_id_from_seed::<sr25519::Public>("Charlie//stash"),
-            get_account_id_from_seed::<sr25519::Public>("Dave//stash"),
-            get_account_id_from_seed::<sr25519::Public>("Eve//stash"),
-            get_account_id_from_seed::<sr25519::Public>("Ferdie//stash"),
+            dev_account("Alice"),
+            dev_account("Bob"),
+            dev_account("Charlie"),
+            dev_account("Dave"),
+            dev_account("Eve"),
+            dev_account("Ferdie"),
+            dev_account("Alice//stash"),
+            dev_account("Bob//stash"),
+            dev_account("Charlie//stash"),
+            dev_account("Dave//stash"),
+            dev_account("Eve//stash"),
+            dev_account("Ferdie//stash"),
         ],
     ))
     .build())
@@ -307,6 +321,21 @@ fn testnet_genesis(root_key: AccountId, endowed_accounts: Vec<AccountId>) -> ser
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// W-2: genesis endows and sudoes dev Falcon accounts, not sr25519 ones.
+    #[test]
+    fn genesis_uses_dev_falcon_accounts() {
+        let alice = dev_account("Alice");
+        let pk = argonaut_signer_core::dev_keypair("Alice").verifying_key;
+        assert_eq!(<[u8; 32]>::from(alice.clone()), argonaut_primitives_falcon::blake3_hash(&pk));
+        assert_ne!(alice, get_account_id_from_seed::<sp_core::sr25519::Public>("Alice"));
+
+        let patch = testnet_genesis(alice.clone(), vec![alice.clone(), dev_account("Bob")]);
+        assert_eq!(patch["sudo"]["key"], serde_json::to_value(Some(alice.clone())).unwrap());
+        let balances = patch["balances"]["balances"].as_array().unwrap();
+        assert_eq!(balances.len(), 2);
+        assert_eq!(balances[0][0], serde_json::to_value(&alice).unwrap());
+    }
 
     /// B-16: writing the default params into `properties` and reading them
     /// back must reproduce the exact same struct -- the whole point of this

@@ -93,7 +93,7 @@ impl IdentifyAccount for ArgonautSigner {
 
     fn into_account(self) -> AccountId32 {
         match self {
-            ArgonautSigner::Falcon(pk) => AccountId32::from(falcon_crypto::pk_hash(&pk.0)),
+            ArgonautSigner::Falcon(pk) => AccountId32::from(pk_hash(&pk.0)),
             #[cfg(feature = "dev-signatures")]
             ArgonautSigner::Sr25519(pk) => AccountId32::from(pk),
         }
@@ -107,7 +107,7 @@ impl Verify for ArgonautSignature {
         let who: [u8; 32] = *signer.as_ref();
         match self {
             ArgonautSignature::FalconWithKey { sig, pk } => {
-                if falcon_crypto::pk_hash(&pk.0) != who {
+                if pk_hash(&pk.0) != who {
                     return false;
                 }
                 let msg_hash = blake3_hash(msg.get());
@@ -129,7 +129,22 @@ pub fn blake3_hash(data: &[u8]) -> [u8; 32] {
     *blake3::hash(data).as_bytes()
 }
 
+/// `blake3(pk)` -- the account id for a Falcon public key. W-6: computed in
+/// wasm (it is just blake3), not through the `falcon_crypto::pk_hash` host
+/// function, which stays registered only so blocks produced by older runtimes
+/// still execute.
+pub fn pk_hash(pk: &[u8]) -> [u8; 32] {
+    blake3_hash(pk)
+}
+
 /// Host-function interface for Falcon-512 crypto (native-only; no wasm impl).
+///
+/// W-6 versioning: functions here carry an explicit `#[version(1)]`, which is
+/// exactly the default version, so the imported symbols
+/// (`ext_falcon_crypto_*_version_1`) and signatures are unchanged and old wasm
+/// blobs keep linking. Any future change of semantics must add a `#[version(2)]`
+/// sibling rather than editing these in place (old blocks must replay
+/// identically). `pk_hash` is deprecated: use [`pk_hash`] (computed in wasm).
 ///
 /// Register `falcon_crypto::HostFunctions` in the `ExtendHostFunctions` tuple in the
 /// node executor (`node/src/service.rs`).
@@ -137,6 +152,7 @@ pub fn blake3_hash(data: &[u8]) -> [u8; 32] {
 pub trait FalconCrypto {
     /// Verify a Falcon-512 detached signature.
     /// `msg` should be blake3(scale_encoded_payload) — 32 bytes.
+    #[version(1)]
     fn verify(sig: &[u8], msg: &[u8], pk: &[u8]) -> bool {
         use fn_dsa_vrfy::{VerifyingKey, VerifyingKeyStandard, DOMAIN_NONE, HASH_ID_RAW};
         if pk.len() != FALCON512_PK_LEN {
@@ -148,7 +164,9 @@ pub trait FalconCrypto {
         }
     }
 
-    /// Compute blake3(pk) → 32-byte account id.
+    /// Compute blake3(pk) → 32-byte account id. Deprecated: kept registered for
+    /// old runtimes; new code calls the wasm-side [`pk_hash`].
+    #[version(1)]
     fn pk_hash(pk: &[u8]) -> [u8; 32] {
         blake3_hash(pk)
     }
@@ -170,6 +188,28 @@ mod tests {
         let a = blake3_hash(b"hello");
         let b = blake3_hash(b"world");
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn wasm_side_pk_hash_equals_legacy_host_function() {
+        let pk = alloc::vec![7u8; 897];
+        assert_eq!(pk_hash(&pk), falcon_crypto::pk_hash(&pk));
+        assert_eq!(pk_hash(&pk), blake3_hash(&pk));
+    }
+
+    /// Verification must not depend on which fn-dsa code path the machine picks
+    /// (AVX2 vs portable). CI runs this crate with and without
+    /// `--features no_avx2` (scripts/ci-fndsa-differential.sh); signer-core's
+    /// golden-vector test pins the exact key/signature bytes for both paths.
+    #[test]
+    fn sign_verify_is_stable_across_code_paths() {
+        use fn_dsa::{SigningKey, SigningKeyStandard, DOMAIN_NONE, HASH_ID_RAW};
+        let (sign_key, vrfy_key) = keypair(42);
+        let mut sk = SigningKeyStandard::decode(&sign_key).unwrap();
+        let msg = blake3_hash(b"argonaut differential vector");
+        let mut sig = alloc::vec![0u8; fn_dsa::signature_size(sk.get_logn())];
+        sk.sign(&mut rand_seed(43), &DOMAIN_NONE, &HASH_ID_RAW, &msg, &mut sig);
+        assert!(falcon_crypto::verify(&sig, &msg, &vrfy_key));
     }
 
     #[test]
