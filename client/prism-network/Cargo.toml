@@ -10,6 +10,7 @@ parity-scale-codec = { workspace = true, features = ["std"] }
 argonaut-primitives-prism = { path = "../../primitives/prism" }
 argonaut-prism-chain = { path = "../prism-chain" }
 argonaut-prism-db = { path = "../prism-db" }
+sp-core = { workspace = true, features = ["std"] }
 sc-network = { git = "https://github.com/paritytech/polkadot-sdk", branch = "stable2412" }
 sp-runtime = { git = "https://github.com/paritytech/polkadot-sdk", branch = "stable2412" }
 async-channel = "1"
@@ -19,4 +20,3 @@ tokio = { version = "1", features = ["sync", "time"] }
 
 [dev-dependencies]
 argonaut-prism-miner = { path = "../prism-miner" }
-sp-core = { workspace = true, features = ["std"] }

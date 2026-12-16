@@ -1,6 +1,8 @@
 //! Real `sc-network` transport for the two protocols declared in `lib.rs`:
-//! `/argonaut/prism/blocks/1` (notifications, flood gossip) and
-//! `/argonaut/prism/sync/1` (request/response, orphan/catch-up fetch).
+//! `{id}/prism/blocks/1` (notifications, flood gossip) and
+//! `{id}/prism/sync/1` (request/response, orphan/catch-up fetch), where `{id}`
+//! is `/{genesis_hash_hex}/{consensus_params_hash_hex}` (D-5, see
+//! `PrismProtocolNames`).
 //!
 //! Protocol *config* construction (`blocks_protocol_config`/`sync_protocol_config`)
 //! must run before `sc_service::build_network` is called -- see
@@ -12,7 +14,7 @@
 //! protocol configs, generic over `N: NetworkBackend` so it works with either
 //! network backend (`NetworkWorker`/libp2p or `Litep2pNetworkBackend`) the node
 //! is started with.
-use crate::{handle_announcement, BlockAnnouncement, SeenCache, SyncRequest, SyncResponse};
+use crate::{handle_announcement, BlockAnnouncement, PrismProtocolNames, SeenCache, SyncRequest, SyncResponse};
 use argonaut_primitives_prism::{block_hash, H256};
 use argonaut_prism_chain::PrismChain;
 use argonaut_prism_db::PrismDb;
@@ -25,9 +27,10 @@ use sc_network::{
     IfDisconnected, NetworkRequest, NotificationMetrics, PeerId, ProtocolName, ReputationChange,
     RequestFailure,
 };
-use futures::FutureExt;
+use futures::{future::BoxFuture, stream::FuturesUnordered, FutureExt};
 use sp_runtime::traits::Block as BlockT;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 /// N-2: max hashes honoured in one `GetBlocks`. Honest callers send at most 64
 /// (`backfill`'s BATCH); a ~32k-hash request could otherwise make us
@@ -119,7 +122,148 @@ pub(crate) fn serve_get_blocks_with_budget(
 }
 use std::sync::{Arc, Mutex};
 
-/// Build the `/argonaut/prism/blocks/1` notification protocol config + its
+/// N-1: at most this many sync requests in flight to any single peer.
+const MAX_IN_FLIGHT_PER_PEER: usize = 2;
+/// N-1: global cap on sync requests in flight across all peers.
+const MAX_IN_FLIGHT_TOTAL: usize = 32;
+/// Hashes asked for per backfill round (well under `MAX_GET_BLOCKS_HASHES`).
+const BACKFILL_BATCH: usize = 64;
+/// Rounds a hash may go undelivered by a peer before backfill drops it.
+const BACKFILL_MAX_ROUNDS_MISSING: u32 = 5;
+
+/// N-1: concurrency bookkeeping for outstanding requests, per key (peer) and
+/// globally. Pure (no I/O) so it is unit-testable; `K` is `PeerId` in the
+/// worker.
+pub(crate) struct InFlightLimiter<K> {
+    per_peer: HashMap<K, usize>,
+    total: usize,
+    max_per_peer: usize,
+    max_total: usize,
+}
+
+impl<K: Hash + Eq + Copy> InFlightLimiter<K> {
+    pub(crate) fn new(max_per_peer: usize, max_total: usize) -> Self {
+        InFlightLimiter { per_peer: HashMap::new(), total: 0, max_per_peer, max_total }
+    }
+
+    /// Reserve a slot for `peer`; `false` (and no state change) if either the
+    /// per-peer or the global cap is reached.
+    pub(crate) fn try_acquire(&mut self, peer: K) -> bool {
+        if self.total >= self.max_total {
+            return false;
+        }
+        let held = self.per_peer.get(&peer).copied().unwrap_or(0);
+        if held >= self.max_per_peer {
+            return false;
+        }
+        self.per_peer.insert(peer, held + 1);
+        self.total += 1;
+        true
+    }
+
+    /// Free a slot previously taken with `try_acquire`. Releasing a peer with
+    /// no slots held is a no-op.
+    pub(crate) fn release(&mut self, peer: &K) {
+        if let Some(n) = self.per_peer.get_mut(peer) {
+            *n -= 1;
+            self.total -= 1;
+            if *n == 0 {
+                self.per_peer.remove(peer);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> usize {
+        self.total
+    }
+}
+
+/// N-1: the state of one peer's iterative backfill, advanced one request at a
+/// time by the worker loop instead of by a blocking `while` loop. Pure.
+pub(crate) struct BackfillState {
+    /// hash -> number of rounds it was requested but not delivered.
+    pending: HashMap<H256, u32>,
+    /// The batch currently in flight.
+    batch: Vec<H256>,
+}
+
+impl BackfillState {
+    pub(crate) fn new(seed: Vec<H256>) -> Self {
+        BackfillState { pending: seed.into_iter().map(|h| (h, 0)).collect(), batch: Vec::new() }
+    }
+
+    /// Pick the next batch to request (and remember it as in flight), or
+    /// `None` when nothing is pending.
+    pub(crate) fn next_batch(&mut self) -> Option<Vec<H256>> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let batch: Vec<H256> = self.pending.keys().take(BACKFILL_BATCH).copied().collect();
+        self.batch = batch.clone();
+        Some(batch)
+    }
+
+    /// Peer unreachable this round: drop the batch rather than spin on a dead
+    /// peer; a live peer re-advertises via the next periodic status check.
+    pub(crate) fn drop_batch(&mut self) {
+        for h in self.batch.drain(..) {
+            self.pending.remove(&h);
+        }
+    }
+
+    /// A requested block arrived.
+    pub(crate) fn deliver(&mut self, hash: &H256) {
+        self.pending.remove(hash);
+    }
+
+    /// A delivered block is itself missing `hash`.
+    pub(crate) fn add_missing(&mut self, hash: H256) {
+        self.pending.entry(hash).or_insert(0);
+    }
+
+    /// End of round: every batch hash the peer did not return gets a retry
+    /// strike and is dropped after `BACKFILL_MAX_ROUNDS_MISSING`. Returns the
+    /// hashes dropped this round (the caller records them in the N-6
+    /// `CantServe` cache).
+    pub(crate) fn finish_round(&mut self, returned: &HashSet<H256>) -> Vec<H256> {
+        let mut dropped = Vec::new();
+        for h in self.batch.drain(..) {
+            if !returned.contains(&h) {
+                let retries = self.pending.entry(h).or_insert(0);
+                *retries += 1;
+                if *retries > BACKFILL_MAX_ROUNDS_MISSING {
+                    self.pending.remove(&h);
+                    dropped.push(h);
+                }
+            }
+        }
+        dropped
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
+/// What an in-flight sync request was for.
+enum JobKind {
+    /// `GetBlocks` for these missing refs of a just-received block.
+    Fetch(Vec<H256>),
+    /// `GetStatus`, to seed a backfill.
+    Status,
+    /// One `GetBlocks` round of the peer's `BackfillState`.
+    Backfill,
+}
+
+/// Completion of one sync request; `response` is `None` on any failure.
+struct JobDone {
+    peer: PeerId,
+    kind: JobKind,
+    response: Option<Vec<u8>>,
+}
+
+/// Build the blocks notification protocol config + its
 /// `NotificationService` handle.
 ///
 /// GRANDPA and the transactions protocol both register with zero dedicated
@@ -131,6 +275,7 @@ use std::sync::{Arc, Mutex};
 /// generous slot budget) -- simpler, and sufficient for gossiping between the
 /// small number of peers a devnet actually has.
 pub fn blocks_protocol_config<B, N>(
+    names: &PrismProtocolNames,
     metrics: NotificationMetrics,
     peer_store_handle: Arc<dyn sc_network::config::PeerStoreProvider>,
 ) -> (N::NotificationProtocolConfig, Box<dyn NotificationService>)
@@ -139,7 +284,7 @@ where
     N: NetworkBackend<B, <B as BlockT>::Hash>,
 {
     N::notification_config(
-        ProtocolName::from(crate::PRISM_BLOCKS_PROTOCOL),
+        names.blocks.clone(),
         Vec::new(),
         1024 * 1024,
         None,
@@ -154,10 +299,11 @@ where
     )
 }
 
-/// Build the `/argonaut/prism/sync/1` request/response protocol config. The
+/// Build the sync request/response protocol config. The
 /// caller keeps the returned `IncomingRequest` receiver to answer requests
 /// (see `PrismNetworkWorker::run`'s handling below).
 pub fn sync_protocol_config<B, N>(
+    names: &PrismProtocolNames,
     inbound_queue: async_channel::Sender<IncomingRequest>,
 ) -> N::RequestResponseProtocolConfig
 where
@@ -165,7 +311,7 @@ where
     N: NetworkBackend<B, <B as BlockT>::Hash>,
 {
     N::request_response_config(
-        ProtocolName::from(crate::PRISM_SYNC_PROTOCOL),
+        names.sync.clone(),
         Vec::new(),
         1024 * 1024,
         16 * 1024 * 1024,
@@ -175,7 +321,7 @@ where
 }
 
 /// Drives both protocols for a running node: gossips/validates/inserts blocks
-/// received over `/argonaut/prism/blocks/1`, answers `/argonaut/prism/sync/1`
+/// received over the blocks protocol, answers the sync protocol
 /// requests from `db`, and floods newly-mined blocks (received over
 /// `mined_blocks`) to connected peers.
 pub struct PrismNetworkWorker {
@@ -194,10 +340,24 @@ pub struct PrismNetworkWorker {
     peers: HashSet<PeerId>,
     /// N-6: see `CantServe`.
     cant_serve: CantServe,
+    /// D-5: the genesis/params-bound sync protocol name outbound requests use.
+    sync_protocol: ProtocolName,
+    /// N-1: outstanding outbound sync requests, polled concurrently with the
+    /// rest of the loop (they borrow nothing from the worker) so a slow peer
+    /// only delays its own request, never gossip or request serving.
+    jobs: FuturesUnordered<BoxFuture<'static, JobDone>>,
+    limiter: InFlightLimiter<PeerId>,
+    /// Hashes with a `Fetch` request in flight (avoids duplicate requests).
+    fetching: HashSet<H256>,
+    /// Peers with a `GetStatus` request in flight.
+    status_in_flight: HashSet<PeerId>,
+    /// At most one iterative backfill per peer.
+    backfills: HashMap<PeerId, BackfillState>,
 }
 
 impl PrismNetworkWorker {
     pub fn new(
+        protocol_names: &PrismProtocolNames,
         notification_service: Box<dyn NotificationService>,
         sync_requests: async_channel::Receiver<IncomingRequest>,
         network: Arc<dyn NetworkServiceTrait>,
@@ -218,6 +378,12 @@ impl PrismNetworkWorker {
                 seen: SeenCache::new(),
                 peers: HashSet::new(),
                 cant_serve: CantServe::default(),
+                sync_protocol: protocol_names.sync.clone(),
+                jobs: FuturesUnordered::new(),
+                limiter: InFlightLimiter::new(MAX_IN_FLIGHT_PER_PEER, MAX_IN_FLIGHT_TOTAL),
+                fetching: HashSet::new(),
+                status_in_flight: HashSet::new(),
+                backfills: HashMap::new(),
             },
             mined_tx,
         )
@@ -235,29 +401,81 @@ impl PrismNetworkWorker {
 
     /// Ask `from` (the peer who announced something we're missing refs for)
     /// to send us the missing blocks, and insert whatever comes back.
-    async fn fetch(&mut self, from: PeerId, missing: Vec<H256>) {
-        if missing.is_empty() {
+    ///
+    /// N-1: this only *starts* the request (subject to the in-flight limits);
+    /// the response is handled by `handle_job_done` when it completes. A
+    /// refused or failed fetch is not retried here: the periodic resync
+    /// re-requests anything still missing (`orphan_missing_refs`).
+    fn start_fetch(&mut self, from: PeerId, missing: Vec<H256>) {
+        // N-2: stay under the server's per-request hash cap. `insert` returns
+        // false for hashes already being fetched (or duplicated in `missing`).
+        let wanted: Vec<H256> = missing
+            .into_iter()
+            .take(MAX_GET_BLOCKS_HASHES)
+            .filter(|h| self.fetching.insert(*h))
+            .collect();
+        if wanted.is_empty() {
             return;
         }
-        // N-2: stay under the server's per-request hash cap.
-        let mut missing = missing;
-        missing.truncate(MAX_GET_BLOCKS_HASHES);
-        let request = SyncRequest::GetBlocks(missing).encode();
-        let Some(response) = sync_request(&self.network, from, request).await else { return };
-        let Ok(SyncResponse::Blocks(blocks)) = SyncResponse::decode(&mut response.as_slice()) else {
-            return;
-        };
-        for block in blocks {
-            // `process` -> `fetch` -> `process` is a genuine (bounded by how
-            // many hops of missing refs actually exist) recursive cycle;
-            // async fn requires explicit boxing to give the future a static size.
-            Box::pin(self.process(BlockAnnouncement::Full(block), Some(from))).await;
+        let request = SyncRequest::GetBlocks(wanted.clone()).encode();
+        if !self.spawn_request(from, JobKind::Fetch(wanted.clone()), request) {
+            for h in &wanted {
+                self.fetching.remove(h);
+            }
+            log::debug!(target: "prism", "fetch from {from} deferred: in-flight limit reached");
+        }
+    }
+
+    /// N-1: start one sync request to `peer` as a concurrently polled job.
+    /// Returns `false` (nothing started) if the per-peer or global in-flight
+    /// limit is reached. The future owns everything it needs, so it is
+    /// `'static` and `Send`.
+    fn spawn_request(&mut self, peer: PeerId, kind: JobKind, request: Vec<u8>) -> bool {
+        if !self.limiter.try_acquire(peer) {
+            return false;
+        }
+        let network = self.network.clone();
+        let protocol = self.sync_protocol.clone();
+        self.jobs.push(
+            async move {
+                let response = sync_request(&network, protocol, peer, request).await;
+                JobDone { peer, kind, response }
+            }
+            .boxed(),
+        );
+        true
+    }
+
+    /// N-1: apply the result of a finished request (all the state mutation
+    /// the old inline `.await`s used to do after each round-trip).
+    fn handle_job_done(&mut self, done: JobDone) {
+        let JobDone { peer, kind, response } = done;
+        self.limiter.release(&peer);
+        match kind {
+            JobKind::Fetch(hashes) => {
+                for h in &hashes {
+                    self.fetching.remove(h);
+                }
+                let Some(response) = response else { return };
+                let Ok(SyncResponse::Blocks(blocks)) = SyncResponse::decode(&mut response.as_slice()) else {
+                    return;
+                };
+                for block in blocks {
+                    self.process(BlockAnnouncement::Full(block), Some(peer));
+                }
+            }
+            JobKind::Status => {
+                self.status_in_flight.remove(&peer);
+                let Some(response) = response else { return };
+                self.begin_backfill(peer, response);
+            }
+            JobKind::Backfill => self.continue_backfill(peer, response),
         }
     }
 
     /// Shared path for both self-mined and network-received blocks: validate,
     /// insert, gossip onward, and chase any refs it's still missing.
-    async fn process(&mut self, announcement: BlockAnnouncement, source: Option<PeerId>) {
+    fn process(&mut self, announcement: BlockAnnouncement, source: Option<PeerId>) {
         let outcome = {
             let mut chain = self.chain.lock().expect("PrismChain mutex poisoned");
             // B-2: read the *live* (possibly retargeted) params straight off
@@ -291,7 +509,7 @@ impl PrismNetworkWorker {
             self.gossip(block);
         }
         if let Some(peer) = source {
-            self.fetch(peer, outcome.to_fetch).await;
+            self.start_fetch(peer, outcome.to_fetch);
         }
     }
 
@@ -338,9 +556,22 @@ impl PrismNetworkWorker {
     /// peer's `cant_serve` negative cache and is not re-sent to it for
     /// `CANT_SERVE_TTL`, while peers that haven't failed (e.g. the archive
     /// node) still get it every tick.
-    async fn request_status_and_maybe_backfill(&mut self, peer: PeerId) {
-        let request = SyncRequest::GetStatus.encode();
-        let Some(response) = sync_request(&self.network, peer, request).await else { return };
+    ///
+    /// N-1: only starts the `GetStatus` request; `begin_backfill` runs when
+    /// it completes. Skipped if this peer already has a status request or a
+    /// backfill in progress (the 30s resync would otherwise stack them).
+    fn start_status(&mut self, peer: PeerId) {
+        if self.status_in_flight.contains(&peer) || self.backfills.contains_key(&peer) {
+            return;
+        }
+        if self.spawn_request(peer, JobKind::Status, SyncRequest::GetStatus.encode()) {
+            self.status_in_flight.insert(peer);
+        }
+    }
+
+    /// Second half of the B-6 status check: `response` is `peer`'s answer to
+    /// `GetStatus`. Build the seed and start a `BackfillState` for `peer`.
+    fn begin_backfill(&mut self, peer: PeerId, response: Vec<u8>) {
         let Ok(SyncResponse::Status { voter_tips, unreferenced_proposers, unreferenced_tx_blocks, .. }) =
             SyncResponse::decode(&mut response.as_slice())
         else {
@@ -378,58 +609,70 @@ impl PrismNetworkWorker {
             target: "prism",
             "backfill: {frontier_n} unknown hash(es) + {orphan_n} orphan ancestor(s) from {peer}"
         );
-        self.backfill(peer, seed).await;
+        self.backfills.insert(peer, BackfillState::new(seed));
+        self.advance_backfill(peer);
     }
 
-    /// Iteratively resolve `seed` and everything it transitively depends on
-    /// from `peer`, in batches, retrying a bounded number of rounds before
-    /// dropping a hash a peer never actually delivers. Each returned block
-    /// is inserted via `insert_backfill_block`, which -- unlike `process` --
-    /// never re-gossips (a fresh/long-offline node backfilling years of
-    /// history shouldn't flood it back out to everyone else).
-    async fn backfill(&mut self, peer: PeerId, seed: Vec<H256>) {
-        const BATCH: usize = 64;
-        const MAX_ROUNDS_MISSING: u32 = 5;
+    /// Iteratively resolve the seed and everything it transitively depends on
+    /// from `peer`, in batches of `BACKFILL_BATCH`, retrying a bounded number
+    /// of rounds (`BACKFILL_MAX_ROUNDS_MISSING`) before dropping a hash a peer
+    /// never actually delivers. Each returned block is inserted via
+    /// `insert_backfill_block`, which -- unlike `process` -- never re-gossips
+    /// (a fresh/long-offline node backfilling years of history shouldn't
+    /// flood it back out to everyone else).
+    ///
+    /// N-1: the old `while` loop is now a state machine: this sends the next
+    /// batch of the peer's `BackfillState` as a job, and `continue_backfill`
+    /// calls it again when the response arrives.
+    fn advance_backfill(&mut self, peer: PeerId) {
+        let Some(state) = self.backfills.get_mut(&peer) else { return };
+        let Some(batch) = state.next_batch() else {
+            self.backfills.remove(&peer);
+            return;
+        };
+        let request = SyncRequest::GetBlocks(batch).encode();
+        if !self.spawn_request(peer, JobKind::Backfill, request) {
+            // Can't happen in practice (the slot the finished job released is
+            // free) -- but if it does, drop the session; the next resync tick
+            // restarts it.
+            self.backfills.remove(&peer);
+        }
+    }
 
-        let mut pending: HashMap<H256, u32> = seed.into_iter().map(|h| (h, 0)).collect();
-        while !pending.is_empty() {
-            let batch: Vec<H256> = pending.keys().take(BATCH).copied().collect();
-            let request = SyncRequest::GetBlocks(batch.clone()).encode();
-            let Some(response) = sync_request(&self.network, peer, request).await else {
-                // Peer unreachable this round -- drop the batch rather than
-                // spin on a dead peer; a live peer re-advertises via the
-                // next periodic status check.
-                for h in &batch {
-                    pending.remove(h);
-                }
-                continue;
-            };
-            let blocks = match SyncResponse::decode(&mut response.as_slice()) {
-                Ok(SyncResponse::Blocks(blocks)) => blocks,
-                _ => Vec::new(),
-            };
-
-            let mut returned = HashSet::new();
-            for block in blocks {
-                let hash = block_hash(&block.header);
-                returned.insert(hash);
-                pending.remove(&hash);
-                for missing in self.insert_backfill_block(block) {
-                    pending.entry(missing).or_insert(0);
-                }
-            }
-            for h in &batch {
-                if !returned.contains(h) {
-                    let retries = pending.entry(*h).or_insert(0);
-                    *retries += 1;
-                    if *retries > MAX_ROUNDS_MISSING {
-                        pending.remove(h);
-                        // N-6: this peer answered but never delivered `h`.
-                        self.cant_serve.record(peer, *h, std::time::Instant::now());
+    /// One backfill round finished: `response` is `None` if the peer was
+    /// unreachable (batch dropped), else the raw `GetBlocks` response.
+    fn continue_backfill(&mut self, peer: PeerId, response: Option<Vec<u8>>) {
+        // Taken out of the map while blocks are inserted (`insert_backfill_block`
+        // needs `&mut self`); put back below if work remains.
+        let Some(mut state) = self.backfills.remove(&peer) else { return };
+        match response {
+            None => state.drop_batch(),
+            Some(response) => {
+                let blocks = match SyncResponse::decode(&mut response.as_slice()) {
+                    Ok(SyncResponse::Blocks(blocks)) => blocks,
+                    _ => Vec::new(),
+                };
+                let mut returned = HashSet::new();
+                for block in blocks {
+                    let hash = block_hash(&block.header);
+                    returned.insert(hash);
+                    state.deliver(&hash);
+                    for missing in self.insert_backfill_block(block) {
+                        state.add_missing(missing);
                     }
+                }
+                let now = std::time::Instant::now();
+                for h in state.finish_round(&returned) {
+                    // N-6: this peer answered but never delivered `h`.
+                    self.cant_serve.record(peer, h, now);
                 }
             }
         }
+        if state.is_done() {
+            return;
+        }
+        self.backfills.insert(peer, state);
+        self.advance_backfill(peer);
     }
 
     /// Validate+insert a single backfilled block without gossiping it.
@@ -470,16 +713,19 @@ impl PrismNetworkWorker {
                         NotificationEvent::NotificationStreamOpened { peer, .. } => {
                             log::info!(target: "prism", "substream opened with {peer}");
                             self.peers.insert(peer);
-                            self.request_status_and_maybe_backfill(peer).await;
+                            self.start_status(peer);
                         }
                         NotificationEvent::NotificationStreamClosed { peer } => {
                             log::info!(target: "prism", "substream closed with {peer}");
                             self.peers.remove(&peer);
                             self.cant_serve.forget_peer(&peer);
+                            // N-1: abandon any backfill session; in-flight
+                            // requests still complete and release their slots.
+                            self.backfills.remove(&peer);
                         }
                         NotificationEvent::NotificationReceived { peer, notification } => {
                             if let Ok(announcement) = BlockAnnouncement::decode(&mut notification.as_slice()) {
-                                self.process(announcement, Some(peer)).await;
+                                self.process(announcement, Some(peer));
                             }
                         }
                     }
@@ -495,11 +741,17 @@ impl PrismNetworkWorker {
                 }
                 mined = futures::stream::StreamExt::next(&mut self.mined_blocks).fuse() => {
                     let Some(block) = mined else { continue };
-                    self.process(BlockAnnouncement::Full(block), None).await;
+                    self.process(BlockAnnouncement::Full(block), None);
+                }
+                // N-1: completed outbound requests. `select_next_some` makes
+                // this branch inert while `jobs` is empty (a `next()` on an
+                // empty `FuturesUnordered` would resolve to `None` forever).
+                done = futures::stream::StreamExt::select_next_some(&mut self.jobs) => {
+                    self.handle_job_done(done);
                 }
                 _ = resync.tick().fuse() => {
                     for peer in self.peers.iter().copied().collect::<Vec<_>>() {
-                        self.request_status_and_maybe_backfill(peer).await;
+                        self.start_status(peer);
                     }
                 }
             }
@@ -507,7 +759,7 @@ impl PrismNetworkWorker {
     }
 }
 
-/// B-8: send a `/argonaut/prism/sync/1` request via `start_request`
+/// B-8: send a sync-protocol request via `start_request`
 /// (callback-based) rather than the trait's async `request` wrapper --
 /// `Litep2pNetworkService::request` is a bare `unimplemented!()` (see
 /// `sc-network`'s litep2p backend source), so every call site that used it
@@ -533,13 +785,14 @@ impl PrismNetworkWorker {
 /// distinguishing.
 async fn sync_request(
     network: &Arc<dyn NetworkServiceTrait>,
+    protocol: ProtocolName,
     peer: PeerId,
     payload: Vec<u8>,
 ) -> Option<Vec<u8>> {
     let (tx, rx) = futures::channel::oneshot::channel();
     network.start_request(
         peer,
-        ProtocolName::from(crate::PRISM_SYNC_PROTOCOL),
+        protocol,
         payload,
         None,
         tx,

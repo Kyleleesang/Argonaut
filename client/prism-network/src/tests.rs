@@ -230,3 +230,86 @@ fn cant_serve_cache_is_per_peer_and_expires() {
     c.forget_peer(&a);
     assert!(!c.is_blocked(&a, &h, t0));
 }
+
+// N-1: per-peer and global in-flight caps.
+#[test]
+fn in_flight_limiter_enforces_per_peer_and_global_caps() {
+    use crate::wire::InFlightLimiter;
+    let mut l = InFlightLimiter::<u32>::new(2, 3);
+    assert!(l.try_acquire(1));
+    assert!(l.try_acquire(1));
+    assert!(!l.try_acquire(1), "per-peer cap of 2");
+    assert!(l.try_acquire(2));
+    assert_eq!(l.total(), 3);
+    assert!(!l.try_acquire(3), "global cap of 3");
+    // Releasing frees both the peer slot and the global slot.
+    l.release(&1);
+    assert!(l.try_acquire(3));
+    assert!(!l.try_acquire(2), "global cap again");
+    // Releasing a peer holding nothing is a no-op.
+    l.release(&99);
+    assert_eq!(l.total(), 3);
+    // Drain everything; counters return to zero.
+    l.release(&1);
+    l.release(&2);
+    l.release(&3);
+    assert_eq!(l.total(), 0);
+    assert!(l.try_acquire(1) && l.try_acquire(1));
+}
+
+// N-1: backfill state machine mirrors the old blocking loop's bookkeeping.
+#[test]
+fn backfill_state_batches_retries_and_drops() {
+    use crate::wire::BackfillState;
+    let hs: Vec<H256> = (0u8..3).map(|i| H256::from([i + 1; 32])).collect();
+    let mut s = BackfillState::new(hs.clone());
+    assert!(!s.is_done());
+
+    // Round 1: peer returns hs[0] and reveals it is missing a new ancestor.
+    let batch = s.next_batch().unwrap();
+    assert_eq!(batch.len(), 3);
+    let anc = H256::from([9u8; 32]);
+    s.deliver(&hs[0]);
+    s.add_missing(anc);
+    let returned: HashSet<H256> = [hs[0]].into_iter().collect();
+    assert!(s.finish_round(&returned).is_empty());
+    let next = s.next_batch().unwrap();
+    assert_eq!(next.len(), 3); // hs[1], hs[2], anc
+    assert!(!next.contains(&hs[0]));
+
+    // Peer never serves anything: each hash is dropped after 5 strikes
+    // (the 6th miss) and reported exactly once as dropped.
+    let none = HashSet::new();
+    let mut dropped = Vec::new();
+    for _ in 0..10 {
+        if s.next_batch().is_none() {
+            break;
+        }
+        dropped.extend(s.finish_round(&none));
+    }
+    assert!(s.is_done());
+    assert_eq!(dropped.len(), 3);
+}
+
+#[test]
+fn backfill_state_drop_batch_and_batch_size() {
+    use crate::wire::BackfillState;
+    let seed: Vec<H256> = (0u16..200)
+        .map(|i| {
+            let mut b = [0u8; 32];
+            b[..2].copy_from_slice(&i.to_be_bytes());
+            H256::from(b)
+        })
+        .collect();
+    let mut s = BackfillState::new(seed);
+    assert_eq!(s.next_batch().unwrap().len(), 64);
+    s.drop_batch(); // unreachable peer: the in-flight batch is forgotten
+    assert!(!s.is_done());
+    let mut rounds = 1;
+    while s.next_batch().is_some() {
+        s.drop_batch();
+        rounds += 1;
+    }
+    assert_eq!(rounds, 4); // 64 + 64 + 64 + 8
+    assert!(s.is_done());
+}

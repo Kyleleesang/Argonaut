@@ -5,6 +5,7 @@ use argonaut_prism_chain::PrismChain;
 use argonaut_prism_db::PrismDb;
 use argonaut_prism_miner::{build_template, PrismMiner};
 use argonaut_prism_network::wire::{blocks_protocol_config, sync_protocol_config, PrismNetworkWorker};
+use argonaut_prism_network::{consensus_params_hash, PrismProtocolNames};
 use argonaut_runtime::{self, opaque::Block, RuntimeApi};
 use parity_scale_codec::Encode;
 use sc_client_api::Backend;
@@ -145,12 +146,34 @@ pub fn new_full<N: sc_network::NetworkBackend<Block, <Block as sp_runtime::trait
     // B2: Prism's own gossip (blocks) and sync (orphan/catch-up fetch) protocols,
     // registered alongside the main chain's sync protocol. Config construction
     // must happen before `build_network` consumes `net_config` by value below.
-    let (prism_blocks_config, prism_notification_service) =
-        blocks_protocol_config::<Block, N>(metrics.clone(), net_config.peer_store_handle());
+    //
+    // D-5: protocol names carry the genesis hash and a hash of the chain-spec
+    // consensus params, so nodes with a different spec/params can't connect.
+    // (Params are re-parsed here only because registration precedes the
+    // validated parse further down; the parse is pure.)
+    let prism_protocol_names = {
+        let p = crate::chain_spec::prism_params_from_properties(&config.chain_spec.properties());
+        PrismProtocolNames::new(
+            client.info().genesis_hash,
+            &consensus_params_hash(
+                p.m_voter_chains,
+                p.difficulty_shift,
+                p.target_interval_ms,
+                p.k_deep_confirmation,
+                p.beta_percent,
+                p.eps_exponent,
+            ),
+        )
+    };
+    let (prism_blocks_config, prism_notification_service) = blocks_protocol_config::<Block, N>(
+        &prism_protocol_names,
+        metrics.clone(),
+        net_config.peer_store_handle(),
+    );
     net_config.add_notification_protocol(prism_blocks_config);
 
     let (prism_sync_tx, prism_sync_rx) = async_channel::bounded(64);
-    let prism_sync_config = sync_protocol_config::<Block, N>(prism_sync_tx);
+    let prism_sync_config = sync_protocol_config::<Block, N>(&prism_protocol_names, prism_sync_tx);
     net_config.add_request_response_protocol(prism_sync_config);
 
     let (network, system_rpc_tx, tx_handler_controller, network_starter, sync_service) =
@@ -273,6 +296,7 @@ pub fn new_full<N: sc_network::NetworkBackend<Block, <Block as sp_runtime::trait
     let confirmation_notify = Arc::new(tokio::sync::Notify::new());
 
     let (prism_worker, prism_mined_tx) = PrismNetworkWorker::new(
+        &prism_protocol_names,
         prism_notification_service,
         prism_sync_rx,
         network.clone(),
