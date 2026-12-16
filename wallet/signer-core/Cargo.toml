@@ -9,6 +9,11 @@ description = "Falcon-512 keystore, address derivation, and transaction signing 
 fn-dsa = { workspace = true }
 blake3 = { workspace = true, features = ["std"] }
 blake2 = "0.10"
+# Only for the `no_avx2` differential-test feature below.
+fn-dsa-comm = { version = "0.2", default-features = false, optional = true }
+fn-dsa-kgen = { version = "0.2", default-features = false, optional = true }
+fn-dsa-sign = { version = "0.2", default-features = false, optional = true }
+fn-dsa-vrfy = { version = "0.2", default-features = false, optional = true }
 # Keystore KDF (W-1). `alloc` provides hash_password_into; no `rayon`/`std`, so it builds for wasm32.
 argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 bs58 = "0.5"
@@ -29,8 +34,16 @@ sp-runtime = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
 
 [features]
-# Force fn-dsa onto its portable (non-AVX2) code paths. fn-dsa selects AVX2 at
-# compile time via its own `no_avx2` feature (runtime-detected otherwise), so a
-# differential check is: run the golden-vector tests with and without this
-# feature and require identical outputs (scripts/ci-fndsa-differential.sh).
-no_avx2 = ["fn-dsa/no_avx2"]
+# Force fn-dsa onto its portable (non-AVX2) code paths. fn-dsa's own `no_avx2`
+# feature does NOT propagate to its sub-crates (comm/kgen/sign/vrfy each have
+# their own), hence the explicit forwarding below. Otherwise AVX2 is
+# runtime-detected. Differential check: run the golden-vector tests with and
+# without this feature and require identical pinned outputs
+# (scripts/ci-fndsa-differential.sh).
+no_avx2 = [
+    "fn-dsa/no_avx2",
+    "dep:fn-dsa-comm", "fn-dsa-comm/no_avx2",
+    "dep:fn-dsa-kgen", "fn-dsa-kgen/no_avx2",
+    "dep:fn-dsa-sign", "fn-dsa-sign/no_avx2",
+    "dep:fn-dsa-vrfy", "fn-dsa-vrfy/no_avx2",
+]

@@ -39,7 +39,7 @@ impl<T: pallet::Config> KeyProvider<T::AccountId> for pallet::Pallet<T> {
 
 #[frame_support::pallet]
 pub mod pallet {
-    use argonaut_primitives_falcon::{falcon_crypto, FalconPublic};
+    use argonaut_primitives_falcon::{pk_hash, FalconPublic};
     use frame_support::{
         pallet_prelude::*,
         traits::{
@@ -122,9 +122,9 @@ pub mod pallet {
             ensure!(!Keys::<T>::contains_key(&who), Error::<T>::AlreadyRegistered);
 
             // Verify the pk's hash matches the signer's account id.
-            let pk_hash = falcon_crypto::pk_hash(&pk.0);
+            let key_hash = pk_hash(&pk.0);
             let account_bytes = who.encode();
-            ensure!(pk_hash.as_slice() == account_bytes.as_slice(), Error::<T>::KeyMismatch);
+            ensure!(key_hash.as_slice() == account_bytes.as_slice(), Error::<T>::KeyMismatch);
 
             let deposit = T::KeyDeposit::get();
             T::Currency::hold(&HoldReason::FalconKey.into(), &who, deposit)

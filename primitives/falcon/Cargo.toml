@@ -13,6 +13,8 @@ sp-runtime = { workspace = true }
 sp-runtime-interface = { git = "https://github.com/paritytech/polkadot-sdk", branch = "stable2412", default-features = false }
 blake3 = { workspace = true }
 fn-dsa-vrfy = { workspace = true, optional = true }
+# Only for the `no_avx2` differential-test feature below.
+fn-dsa-comm = { version = "0.2", default-features = false, optional = true }
 
 [dev-dependencies]
 fn-dsa = { workspace = true }
@@ -21,6 +23,9 @@ rand_chacha = "0.3"
 
 [features]
 default = ["std"]
+# Force the verifier onto fn-dsa's portable (non-AVX2) path; fn-dsa-vrfy and
+# fn-dsa-comm each need the flag (see scripts/ci-fndsa-differential.sh).
+no_avx2 = ["fn-dsa-vrfy?/no_avx2", "dep:fn-dsa-comm", "fn-dsa-comm/no_avx2"]
 std = [
     "parity-scale-codec/std",
     "scale-info/std",

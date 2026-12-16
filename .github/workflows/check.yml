@@ -52,3 +52,8 @@ jobs:
 
       - name: Build for benchmarking
         run: cargo check -p argonaut-node --features=runtime-benchmarks --release
+
+      # W-6: fn-dsa picks AVX2 vs portable per machine; both must agree on the
+      # pinned golden vectors.
+      - name: fn-dsa AVX2 vs portable differential
+        run: scripts/ci-fndsa-differential.sh

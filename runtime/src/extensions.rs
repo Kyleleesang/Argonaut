@@ -26,7 +26,7 @@
 //! (`CheckNonce`, `CheckNonZeroSender`, …) expects an already-authorized signer.
 
 use crate::{AccountId, Balances, Runtime, RuntimeCall, RuntimeOrigin, FALCON_KEY_DEPOSIT};
-use argonaut_primitives_falcon::{blake3_hash, falcon_crypto, FalconPublic, FalconSignature};
+use argonaut_primitives_falcon::{blake3_hash, falcon_crypto, pk_hash, FalconPublic, FalconSignature};
 use frame_support::{
     traits::{
         fungible::Inspect,
@@ -163,7 +163,7 @@ impl TransactionExtension<RuntimeCall> for CheckFalconSignature {
                 }
                 // The account is `blake3(pk)`; the inline key proves ownership itself
                 // (no registry lookup needed).
-                let account = AccountId::from(falcon_crypto::pk_hash(&pk.0));
+                let account = AccountId::from(pk_hash(&pk.0));
                 let msg_hash = inherited_implication.using_encoded(blake3_hash);
                 if !falcon_crypto::verify(&sig.0, &msg_hash, &pk.0) {
                     return Err(InvalidTransaction::BadProof.into());
