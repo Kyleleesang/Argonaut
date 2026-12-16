@@ -5,29 +5,60 @@
 //! decode correctness comes from reusing the real type, not restating it.
 
 use argonaut_chain_client::extrinsic::SignMode;
-use argonaut_chain_client::keys::{double_map_key, map_key, Hasher};
+use argonaut_chain_client::channels::ChannelInfo;
+use argonaut_chain_client::keys::{double_map_key, map_key, storage_prefix, Hasher};
 use argonaut_chain_client::{ChainClient, ClientError};
-use argonaut_primitives_storage::{BlobRoot, DealId, EpochIndex, ShardIndex};
+use argonaut_primitives_falcon::{FalconPublic, FalconSignature};
+use argonaut_primitives_storage::{BlobRoot, ChannelId, DealId, EpochIndex, ShardIndex, Voucher};
 use argonaut_runtime::{self as runtime, AccountId, Balance, RuntimeCall};
 use pallet_provider_registry::ProviderInfo;
 use pallet_storage_deals::{Assignment, Deal};
 use rand_core::{CryptoRng, RngCore};
 use sp_core::bounded::BoundedVec;
+use std::sync::Arc;
 
+/// One shared, reconnecting connection. `ChainClient` itself isn't `Clone`
+/// and a dead websocket fails every later request forever, so the handle
+/// keeps the URL and swaps in a fresh client via [`Self::ensure_connected`].
+/// Extrinsic submissions are serialised by `tx_lock`: every loop in the
+/// daemon (proofs, claims, settles, reports) signs with the same account, and
+/// two concurrent `system_accountNextIndex` reads would reuse a nonce.
 pub struct ChainHandle {
-    client: ChainClient,
+    url: String,
+    client: tokio::sync::RwLock<Arc<ChainClient>>,
+    tx_lock: tokio::sync::Mutex<()>,
 }
 
 impl ChainHandle {
     pub async fn connect(url: &str) -> Result<Self, ClientError> {
-        Ok(Self { client: ChainClient::connect(url).await? })
+        Ok(Self {
+            url: url.to_string(),
+            client: tokio::sync::RwLock::new(Arc::new(ChainClient::connect(url).await?)),
+            tx_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    async fn c(&self) -> Arc<ChainClient> {
+        self.client.read().await.clone()
+    }
+
+    /// Re-open the websocket if the current one has died. Cheap when healthy.
+    /// Callers invoke this at the top of a loop iteration / after an error.
+    pub async fn ensure_connected(&self) -> Result<(), ClientError> {
+        if self.c().await.is_connected() {
+            return Ok(());
+        }
+        log::warn!("chain connection lost, reconnecting to {}", self.url);
+        let fresh = Arc::new(ChainClient::connect(&self.url).await?);
+        *self.client.write().await = fresh;
+        Ok(())
     }
 
     // ── provider-registry ───────────────────────────────────────────────
 
     pub async fn provider_info(&self, who: &AccountId) -> Result<Option<ProviderInfo<Balance>>, ClientError> {
         let key = map_key("ProviderRegistry", "Providers", Hasher::Blake2_128Concat, who);
-        self.client.read_storage(&key).await
+        self.c().await.read_storage(&key).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -50,14 +81,15 @@ impl ChainHandle {
             price_per_shard_epoch,
         }
         .into();
-        self.client.submit_call(call, mode, signing_key, signer_account, rng).await
+        let _guard = self.tx_lock.lock().await;
+        self.c().await.submit_call(call, mode, signing_key, signer_account, rng).await
     }
 
     // ── storage-deals ───────────────────────────────────────────────────
 
     pub async fn deal(&self, deal_id: DealId) -> Result<Option<Deal<AccountId, Balance>>, ClientError> {
         let key = map_key("StorageDeals", "Deals", Hasher::Blake2_128Concat, &deal_id);
-        self.client.read_storage(&key).await
+        self.c().await.read_storage(&key).await
     }
 
     pub async fn assignment(
@@ -73,7 +105,7 @@ impl ChainHandle {
             Hasher::Twox64Concat,
             &shard_idx,
         );
-        self.client.read_storage(&key).await
+        self.c().await.read_storage(&key).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -88,7 +120,8 @@ impl ChainHandle {
     ) -> Result<sp_core::H256, ClientError> {
         let call: RuntimeCall =
             runtime::StorageDealsCall::accept_shard { deal_id, shard_idx }.into();
-        self.client.submit_call(call, mode, signing_key, signer_account, rng).await
+        let _guard = self.tx_lock.lock().await;
+        self.c().await.submit_call(call, mode, signing_key, signer_account, rng).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -109,14 +142,15 @@ impl ChainHandle {
                 .map_err(|_| ClientError::Extrinsic("activation slice exceeds MAX_PROOF_BYTES".into()))?,
         }
         .into();
-        self.client.submit_call(call, mode, signing_key, signer_account, rng).await
+        let _guard = self.tx_lock.lock().await;
+        self.c().await.submit_call(call, mode, signing_key, signer_account, rng).await
     }
 
     // ── storage-proofs ──────────────────────────────────────────────────
 
     pub async fn beacon(&self, epoch: EpochIndex) -> Result<Option<[u8; 32]>, ClientError> {
         let key = map_key("StorageProofs", "Beacons", Hasher::Twox64Concat, &epoch);
-        self.client.read_storage(&key).await
+        self.c().await.read_storage(&key).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -137,7 +171,132 @@ impl ChainHandle {
         );
         let call: RuntimeCall =
             runtime::StorageProofsCall::submit_proof { deal_id, shard_idx, epoch, payload }.into();
-        self.client.submit_call(call, mode, signing_key, signer_account, rng).await
+        let _guard = self.tx_lock.lock().await;
+        self.c().await.submit_call(call, mode, signing_key, signer_account, rng).await
+    }
+
+    /// `true` iff a proof for `(deal, shard, epoch)` is already recorded
+    /// on-chain. `submit_proof`'s dispatch errors (`AlreadyProven`,
+    /// `EpochOutOfWindow`, ...) surface only at inclusion, never from
+    /// `author_submitExtrinsic`, so this read is the only way to learn whether
+    /// a submission actually landed.
+    pub async fn proof_recorded(
+        &self,
+        deal_id: DealId,
+        shard_idx: ShardIndex,
+        epoch: EpochIndex,
+    ) -> Result<bool, ClientError> {
+        let key = double_map_key(
+            "StorageProofs",
+            "ProofRecord",
+            Hasher::Blake2_128Concat,
+            &(deal_id, shard_idx),
+            Hasher::Twox64Concat,
+            &epoch,
+        );
+        Ok(self.c().await.read_storage::<()>(&key).await?.is_some())
+    }
+
+    /// One page of raw `StorageDeals::ShardAssignments` keys after
+    /// `start_after` (decode with `watchtower::parse_assignment_key`).
+    pub async fn assignment_keys(
+        &self,
+        start_after: Option<&[u8]>,
+        count: u32,
+    ) -> Result<Vec<Vec<u8>>, ClientError> {
+        let prefix = storage_prefix("StorageDeals", "ShardAssignments");
+        self.c().await.storage_keys_paged(&prefix, count, start_after).await
+    }
+
+    /// `true` iff a miss for `(deal, shard, epoch)` was already reported.
+    pub async fn miss_recorded(
+        &self,
+        deal_id: DealId,
+        shard_idx: ShardIndex,
+        epoch: EpochIndex,
+    ) -> Result<bool, ClientError> {
+        let key = double_map_key(
+            "StorageProofs",
+            "MissRecord",
+            Hasher::Blake2_128Concat,
+            &(deal_id, shard_idx),
+            Hasher::Twox64Concat,
+            &epoch,
+        );
+        Ok(self.c().await.read_storage::<()>(&key).await?.is_some())
+    }
+
+    /// Permissionless `report_missed` (storage-proofs D.6.4). Preconditions
+    /// are enforced at dispatch, not at submit; see `watchtower.rs` for the
+    /// off-chain pre-checks that mirror them.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn report_missed(
+        &self,
+        deal_id: DealId,
+        shard_idx: ShardIndex,
+        epoch: EpochIndex,
+        mode: SignMode,
+        signing_key: &[u8],
+        signer_account: &AccountId,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<sp_core::H256, ClientError> {
+        let call: RuntimeCall =
+            runtime::StorageProofsCall::report_missed { deal_id, shard_idx, epoch }.into();
+        let _guard = self.tx_lock.lock().await;
+        self.c().await.submit_call(call, mode, signing_key, signer_account, rng).await
+    }
+
+    /// Pull vested earnings for one shard (`storage-deals::claim_earnings`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn claim_earnings(
+        &self,
+        deal_id: DealId,
+        shard_idx: ShardIndex,
+        mode: SignMode,
+        signing_key: &[u8],
+        signer_account: &AccountId,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<sp_core::H256, ClientError> {
+        let call: RuntimeCall = runtime::StorageDealsCall::claim_earnings { deal_id, shard_idx }.into();
+        let _guard = self.tx_lock.lock().await;
+        self.c().await.submit_call(call, mode, signing_key, signer_account, rng).await
+    }
+
+    // ── payment-channels / falcon-registry ──────────────────────────────
+
+    pub async fn channel(&self, channel_id: ChannelId) -> Result<Option<ChannelInfo>, ClientError> {
+        self.c().await.channel(channel_id).await
+    }
+
+    /// Registry-mode Falcon public key of `who`, if registered
+    /// (`pallet_falcon_registry::Keys`).
+    pub async fn falcon_key(&self, who: &AccountId) -> Result<Option<FalconPublic>, ClientError> {
+        let key = map_key("FalconRegistry", "Keys", Hasher::Blake2_128Concat, who);
+        self.c().await.read_storage(&key).await
+    }
+
+    /// Settle the freshest voucher for `channel_id`.
+    /// TODO(S-6 pallet change): `settle` is being changed to pay
+    /// `min(cumulative, deposit) - claimed` with a two-phase close; revisit
+    /// this signature (and the `BadVoucher` handling in `settler.rs`) once
+    /// the pallet lands.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn settle_channel(
+        &self,
+        channel_id: ChannelId,
+        voucher: Voucher,
+        sig: FalconSignature,
+        pk: Option<FalconPublic>,
+        mode: SignMode,
+        signing_key: &[u8],
+        signer_account: &AccountId,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<sp_core::H256, ClientError> {
+        let _guard = self.tx_lock.lock().await;
+        self.c()
+            .await
+            .settle_channel(channel_id, voucher, sig, pk, mode, signing_key, signer_account, rng)
+            .await
     }
 
     /// Current epoch, derived from the finalized head's block number --
@@ -145,12 +304,17 @@ impl ChainHandle {
     /// (`number / EpochDuration`), computed client-side so the daemon
     /// doesn't need a runtime API call for it.
     pub async fn current_epoch(&self, epoch_duration_blocks: u64) -> Result<EpochIndex, ClientError> {
-        let (_, number) = self.client.finalized_head().await?;
+        let (_, number) = self.c().await.finalized_head().await?;
         Ok((number / epoch_duration_blocks) as EpochIndex)
     }
 
+    /// Finalized head's block number.
+    pub async fn finalized_number(&self) -> Result<u64, ClientError> {
+        Ok(self.c().await.finalized_head().await?.1)
+    }
+
     pub async fn account_nonce(&self, account: &AccountId) -> Result<u32, ClientError> {
-        self.client.account_nonce(account).await
+        self.c().await.account_nonce(account).await
     }
 }
 

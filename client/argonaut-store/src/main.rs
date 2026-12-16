@@ -93,7 +93,14 @@ fn load_signer(
 ) -> anyhow::Result<(Vec<u8>, Vec<u8>, AccountId)> {
     let json = std::fs::read_to_string(keystore)?;
     let file: FalconKeystoreFile = serde_json::from_str(&json)?;
-    let signing_key = file.open(passphrase.as_deref()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // S-10: prefer the environment over argv (visible in `ps`); the flag still
+    // works for backward compatibility.
+    let env_pass = std::env::var("ARGONAUT_PASSPHRASE").ok().filter(|p| !p.is_empty());
+    if env_pass.is_none() && passphrase.is_some() {
+        eprintln!("warning: --passphrase is visible in `ps`; set ARGONAUT_PASSPHRASE instead");
+    }
+    let effective = env_pass.or_else(|| passphrase.clone());
+    let signing_key = file.open(effective.as_deref()).map_err(|e| anyhow::anyhow!("{e}"))?;
     let account = AccountId::from(argonaut_signer_core::account_id(&file.public_key));
     Ok((signing_key, file.public_key, account))
 }

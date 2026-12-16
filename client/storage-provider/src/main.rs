@@ -17,10 +17,16 @@ use argonaut_runtime::AccountId;
 use argonaut_signer_core::keystore::FalconKeystoreFile;
 use argonaut_storage_provider::blobs::{BlobStore, DiskBlobStore};
 use argonaut_storage_provider::chain::ChainHandle;
+use argonaut_storage_provider::channel_auth::ChainChannelAuthority;
+use argonaut_storage_provider::settler::Settler;
+use argonaut_storage_provider::vouchers::VoucherStore;
+use argonaut_storage_provider::watchtower::Watchtower;
 use argonaut_storage_provider::protocol::{
     RetrievalHandler, ShardAuthority, ShardPushHandler, RETRIEVAL_ALPN, SHARD_PUSH_ALPN,
 };
 use argonaut_storage_provider::responder::{HeldAssignment, Responder};
+use argonaut_storage_provider::retry::RetryPolicy;
+use argonaut_storage_provider::secrets::{self, load_passphrase};
 use clap::{Parser, Subcommand};
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
@@ -43,6 +49,27 @@ enum Command {
     /// Run the long-lived daemon: register if needed, serve shard-push +
     /// retrieval, answer challenges forever.
     Run(RunArgs),
+    /// Run only the watchtower (S-2): scan assignments and call the
+    /// permissionless `report_missed` for provable missed proofs, earning the
+    /// reporter's half of the slash. Needs a funded, Falcon-keyed account for
+    /// fees; holds no shards.
+    Watchtower {
+        #[arg(long)]
+        keystore: PathBuf,
+        /// DEPRECATED (visible in `ps`): use --passphrase-file or ARGONAUT_PASSPHRASE.
+        #[arg(long, hide = true)]
+        passphrase: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        #[arg(long, default_value = "ws://127.0.0.1:9944")]
+        rpc_url: String,
+        #[arg(long, default_value_t = 100)]
+        epoch_duration_blocks: u64,
+        #[arg(long, default_value_t = pallet_storage_proofs::parameters::REPORT_WINDOW_EPOCHS)]
+        report_window_epochs: u32,
+        #[arg(long, default_value_t = 12)]
+        poll_interval_secs: u64,
+    },
     /// One-shot: submit `accept_shard(deal_id, shard_idx)` and exit. D3's
     /// daemon deliberately doesn't auto-bid on deals (see the module doc),
     /// so a provider operator (a human, or a future bidding policy this
@@ -53,8 +80,12 @@ enum Command {
     AcceptShard {
         #[arg(long)]
         keystore: PathBuf,
-        #[arg(long)]
+        /// DEPRECATED (visible in `ps`): use --passphrase-file or ARGONAUT_PASSPHRASE.
+        #[arg(long, hide = true)]
         passphrase: Option<String>,
+        /// File whose contents are the keystore passphrase.
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
         #[arg(long, default_value = "ws://127.0.0.1:9944")]
         rpc_url: String,
         #[arg(long)]
@@ -69,8 +100,13 @@ struct RunArgs {
     /// Path to a `.falcon.json` keystore file (see `argonaut-node falcon-key generate`).
     #[arg(long)]
     keystore: PathBuf,
-    #[arg(long)]
+    /// DEPRECATED (visible in `ps`): use --passphrase-file or ARGONAUT_PASSPHRASE.
+    #[arg(long, hide = true)]
     passphrase: Option<String>,
+    /// File whose contents are the keystore passphrase (else the
+    /// ARGONAUT_PASSPHRASE environment variable is consulted).
+    #[arg(long)]
+    passphrase_file: Option<PathBuf>,
     /// Node RPC WebSocket URL.
     #[arg(long, default_value = "ws://127.0.0.1:9944")]
     rpc_url: String,
@@ -114,6 +150,10 @@ struct RunArgs {
     epoch_duration_blocks: u64,
     #[arg(long, default_value_t = 5)]
     poll_interval_secs: u64,
+    /// How often to sweep the best stored voucher of each channel on-chain
+    /// with `payment-channels::settle`.
+    #[arg(long, default_value_t = 60)]
+    settle_interval_secs: u64,
 }
 
 fn parse_assignment(s: &str) -> Result<(DealId, ShardIndex), String> {
@@ -134,11 +174,13 @@ fn load_or_generate_iroh_secret(data_dir: &std::path::Path) -> anyhow::Result<Se
     if let Ok(bytes) = std::fs::read(&path) {
         let arr: [u8; 32] =
             bytes.try_into().map_err(|_| anyhow::anyhow!("{} is not 32 bytes", path.display()))?;
+        // Tighten a key file created by an older version with default perms.
+        secrets::set_private(&path)?;
         return Ok(SecretKey::from_bytes(&arr));
     }
     let key = SecretKey::generate();
     std::fs::create_dir_all(data_dir)?;
-    std::fs::write(&path, key.to_bytes())?;
+    secrets::write_private(&path, &key.to_bytes())?;
     Ok(key)
 }
 
@@ -149,7 +191,7 @@ fn load_or_generate_iroh_secret(data_dir: &std::path::Path) -> anyhow::Result<Se
 /// first pass; a busy provider might want to cache deal params locally
 /// later.
 struct ChainBackedAuthority {
-    chain: ChainHandle,
+    chain: Arc<ChainHandle>,
     me: AccountId,
 }
 
@@ -170,7 +212,35 @@ async fn main() -> anyhow::Result<()> {
     env_logger::init();
     match Cli::parse().cmd {
         Command::Run(args) => run(args).await,
-        Command::AcceptShard { keystore, passphrase, rpc_url, deal_id, shard_idx } => {
+        Command::Watchtower {
+            keystore,
+            passphrase,
+            passphrase_file,
+            rpc_url,
+            epoch_duration_blocks,
+            report_window_epochs,
+            poll_interval_secs,
+        } => {
+            let passphrase = load_passphrase(passphrase_file.as_deref(), passphrase.as_deref())?;
+            let json = std::fs::read_to_string(&keystore)?;
+            let ks: FalconKeystoreFile = serde_json::from_str(&json)?;
+            let signing_key = ks.open(passphrase.as_deref()).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let tower = Watchtower {
+                chain: Arc::new(ChainHandle::connect(&rpc_url).await?),
+                reporter_account: AccountId::from(argonaut_signer_core::account_id(&ks.public_key)),
+                signing_key,
+                reporter_pk: ks.public_key.clone(),
+                epoch_duration_blocks,
+                report_window_epochs,
+                poll_interval: Duration::from_secs(poll_interval_secs),
+                resubmit_after: 30,
+            };
+            log::info!("watchtower running");
+            tower.run_forever().await;
+            Ok(())
+        }
+        Command::AcceptShard { keystore, passphrase, passphrase_file, rpc_url, deal_id, shard_idx } => {
+            let passphrase = load_passphrase(passphrase_file.as_deref(), passphrase.as_deref())?;
             accept_shard_once(keystore, passphrase, rpc_url, deal_id, shard_idx).await
         }
     }
@@ -209,8 +279,9 @@ async fn accept_shard_once(
 async fn run(args: RunArgs) -> anyhow::Result<()> {
     let json = std::fs::read_to_string(&args.keystore)?;
     let keystore: FalconKeystoreFile = serde_json::from_str(&json)?;
+    let passphrase = load_passphrase(args.passphrase_file.as_deref(), args.passphrase.as_deref())?;
     let signing_key = keystore
-        .open(args.passphrase.as_deref())
+        .open(passphrase.as_deref())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let account = AccountId::from(argonaut_signer_core::account_id(&keystore.public_key));
 
@@ -236,7 +307,7 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     let my_addr: SocketAddr = format!("{}:{}", args.advertise_host, bound.port()).parse()?;
     log::info!("iroh endpoint {my_iroh_id} bound {bound}, advertising {my_addr}");
 
-    let chain = ChainHandle::connect(&args.rpc_url).await?;
+    let chain = Arc::new(ChainHandle::connect(&args.rpc_url).await?);
 
     if chain.provider_info(&account).await?.is_none() {
         log::info!("not yet registered, registering (bootstrap mode)");
@@ -272,13 +343,14 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         }
     }
 
-    // A second, independent connection -- `ChainClient` isn't `Clone` (see
-    // its own doc comment), and the authority check runs concurrently with
-    // the responder loop's own chain calls.
-    let authority_chain = ChainHandle::connect(&args.rpc_url).await?;
-    let authority = Arc::new(ChainBackedAuthority { chain: authority_chain, me: account.clone() });
+    // One shared, reconnecting handle (`ChainHandle` serialises extrinsic
+    // submissions internally, so concurrent loops can't reuse a nonce).
+    let authority = Arc::new(ChainBackedAuthority { chain: chain.clone(), me: account.clone() });
     let shard_push = ShardPushHandler::new(blobs.clone(), authority);
-    let retrieval = RetrievalHandler::new(blobs.clone(), args.price_per_stride);
+    let vouchers = Arc::new(VoucherStore::open(args.data_dir.join("vouchers"))?);
+    let channels = Arc::new(ChainChannelAuthority::new(chain.clone(), Duration::from_secs(6)));
+    let retrieval =
+        RetrievalHandler::new(blobs.clone(), args.price_per_stride, account.clone(), channels, vouchers.clone());
     let router = Router::builder(endpoint)
         .accept(SHARD_PUSH_ALPN, shard_push)
         .accept(RETRIEVAL_ALPN, retrieval)
@@ -291,14 +363,25 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         .map(|(deal_id, shard_idx)| HeldAssignment { deal_id, shard_idx })
         .collect();
 
+    let settler = Settler {
+        chain: chain.clone(),
+        vouchers,
+        signer_account: account.clone(),
+        signing_key: signing_key.clone(),
+        interval: Duration::from_secs(args.settle_interval_secs),
+        resubmit_after: 30,
+    };
+    tokio::spawn(async move { settler.run_forever().await });
+
     let responder = Responder {
-        chain,
+        chain: chain.clone(),
         blobs,
         held,
         signer_account: account,
         signing_key,
         epoch_duration_blocks: args.epoch_duration_blocks,
         poll_interval: Duration::from_secs(args.poll_interval_secs),
+        retry: RetryPolicy::default(),
     };
 
     log::info!("responder loop starting (poll every {}s)", args.poll_interval_secs);

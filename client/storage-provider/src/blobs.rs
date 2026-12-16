@@ -17,7 +17,7 @@ use argonaut_primitives_storage::BlobRoot;
 use async_trait::async_trait;
 use bao_tree::io::outboard::PreOrderMemOutboard;
 use bao_tree::io::sync::encode_ranges_validated;
-use bao_tree::{BlockSize, ChunkNum, ChunkRanges};
+use bao_tree::{BaoTree, BlockSize, ChunkNum, ChunkRanges};
 use std::path::{Path, PathBuf};
 
 #[async_trait]
@@ -44,6 +44,32 @@ pub trait BlobStore: Send + Sync {
     async fn delete(&self, root: &BlobRoot) -> anyhow::Result<()>;
 }
 
+/// On-disk outboard file layout (`<root-hex>.obao`): the 32-byte blob root,
+/// then the raw pre-order outboard hashes (`PreOrderMemOutboard::data`).
+/// Persisting it means a proof costs one chunk's worth of hashing instead of
+/// re-hashing the whole shard (S-10).
+fn encode_outboard(ob: &PreOrderMemOutboard) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32 + ob.data.len());
+    out.extend_from_slice(ob.root.as_bytes());
+    out.extend_from_slice(&ob.data);
+    out
+}
+
+/// Rebuild an outboard from its on-disk form, or `None` if the file is for a
+/// different root or has the wrong length for a blob of `size` bytes (stale
+/// or truncated: the caller rebuilds from the shard).
+fn decode_outboard(root: &BlobRoot, size: u64, bytes: &[u8]) -> Option<PreOrderMemOutboard> {
+    if bytes.len() < 32 || &bytes[..32] != root {
+        return None;
+    }
+    let tree = BaoTree::new(size, BlockSize::ZERO);
+    let data = bytes[32..].to_vec();
+    if data.len() as u64 != tree.outboard_size() {
+        return None;
+    }
+    Some(PreOrderMemOutboard { root: blake3::Hash::from(*root), tree, data })
+}
+
 /// Local-disk `BlobStore`: one file per blob, named by its hex root, under a
 /// configured directory. Deliberately simple -- correctness (byte-exact bao
 /// slices matching the on-chain root) matters far more than storage
@@ -62,6 +88,48 @@ impl DiskBlobStore {
         self.dir.join(hex::encode(root))
     }
 
+    fn outboard_path_for(&self, root: &BlobRoot) -> PathBuf {
+        self.dir.join(format!("{}.obao", hex::encode(root)))
+    }
+
+    /// Persisted outboard if present and consistent with `data`'s length,
+    /// else build it (checking `data` hashes to `root`) and persist it.
+    async fn load_or_build_outboard(&self, root: &BlobRoot, data: &[u8]) -> anyhow::Result<PreOrderMemOutboard> {
+        if let Ok(bytes) = tokio::fs::read(self.outboard_path_for(root)).await {
+            match decode_outboard(root, data.len() as u64, &bytes) {
+                Some(ob) => return Ok(ob),
+                None => log::warn!("stale outboard for {}, rebuilding", hex::encode(root)),
+            }
+        }
+        // Proven pattern (primitives/storage/src/tests.rs::encode_chunk):
+        // BlockSize::ZERO matches the host fn's own `BaoTree::new` call
+        // (D.3.3's native impl notes -- chunk-level verification is
+        // independent of any outboard block-size choice).
+        let ob = PreOrderMemOutboard::create(data, BlockSize::ZERO);
+        let actual_root = *ob.root.as_bytes();
+        anyhow::ensure!(
+            &actual_root == root,
+            "stored blob's computed root {} does not match requested root {} -- \
+             on-disk corruption or a store_bytes/root mismatch bug",
+            hex::encode(actual_root),
+            hex::encode(root)
+        );
+        self.persist_outboard(root, &ob).await;
+        Ok(ob)
+    }
+
+    /// Best-effort: a failed write only means the next proof rebuilds it.
+    async fn persist_outboard(&self, root: &BlobRoot, ob: &PreOrderMemOutboard) {
+        let path = self.outboard_path_for(root);
+        let bytes = encode_outboard(ob);
+        let res = tokio::task::spawn_blocking(move || crate::vouchers::write_atomic(&path, &bytes)).await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log::warn!("failed to persist outboard for {}: {e}", hex::encode(root)),
+            Err(e) => log::warn!("outboard persist task failed: {e}"),
+        }
+    }
+
     /// Store raw shard bytes directly (the common D3 path: a provider
     /// receives shard bytes out-of-band at `accept_shard` time, not by
     /// fetching a file off local disk). Returns the computed root, so the
@@ -71,6 +139,9 @@ impl DiskBlobStore {
         let root = *blake3::hash(bytes).as_bytes();
         let path = self.path_for(&root);
         tokio::fs::write(&path, bytes).await?;
+        // Build + persist the outboard now so the first proof is cheap too.
+        let ob = PreOrderMemOutboard::create(bytes, BlockSize::ZERO);
+        self.persist_outboard(&root, &ob).await;
         Ok(root)
     }
 }
@@ -94,19 +165,7 @@ impl BlobStore for DiskBlobStore {
 
     async fn bao_slice(&self, root: &BlobRoot, chunk: u64) -> anyhow::Result<Vec<u8>> {
         let data = tokio::fs::read(self.path_for(root)).await?;
-        // Proven pattern (primitives/storage/src/tests.rs::encode_chunk):
-        // BlockSize::ZERO matches the host fn's own `BaoTree::new` call
-        // (D.3.3's native impl notes -- chunk-level verification is
-        // independent of any outboard block-size choice).
-        let ob = PreOrderMemOutboard::create(&data, BlockSize::ZERO);
-        let actual_root = *ob.root.as_bytes();
-        anyhow::ensure!(
-            &actual_root == root,
-            "stored blob's computed root {} does not match requested root {} -- \
-             on-disk corruption or a store_bytes/root mismatch bug",
-            hex::encode(actual_root),
-            hex::encode(root)
-        );
+        let ob = self.load_or_build_outboard(root, &data).await?;
         let ranges = ChunkRanges::from(ChunkNum(chunk)..ChunkNum(chunk + 1));
         let mut slice = Vec::new();
         encode_ranges_validated(&data, &ob, ranges.as_ref(), &mut slice)?;
@@ -132,6 +191,7 @@ impl BlobStore for DiskBlobStore {
         if tokio::fs::try_exists(&path).await? {
             tokio::fs::remove_file(&path).await?;
         }
+        let _ = tokio::fs::remove_file(self.outboard_path_for(root)).await;
         Ok(())
     }
 }
@@ -194,6 +254,36 @@ mod tests {
         let tail = store.read_range(&root, 9_500, 1_000).await.unwrap();
         assert_eq!(tail, data[9_500..10_000]);
         assert_eq!(tail.len(), 500);
+    }
+
+    #[tokio::test]
+    async fn outboard_is_persisted_and_reused_for_proofs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DiskBlobStore::new(dir.path().to_path_buf()).unwrap();
+        let data: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        let root = store.store_bytes(&data).await.unwrap();
+        let obao = dir.path().join(format!("{}.obao", hex::encode(root)));
+        assert!(obao.exists());
+
+        let fresh = store.bao_slice(&root, 3).await.unwrap();
+        // Remove the outboard: it is rebuilt and the proof is identical.
+        std::fs::remove_file(&obao).unwrap();
+        let rebuilt = store.bao_slice(&root, 3).await.unwrap();
+        assert_eq!(fresh, rebuilt);
+        assert!(obao.exists());
+    }
+
+    #[test]
+    fn outboard_encoding_round_trips_and_rejects_mismatches() {
+        let data = vec![7u8; 4096];
+        let ob = PreOrderMemOutboard::create(&data, BlockSize::ZERO);
+        let root = *ob.root.as_bytes();
+        let bytes = encode_outboard(&ob);
+        assert_eq!(decode_outboard(&root, 4096, &bytes), Some(ob));
+        // Different blob size, wrong root, truncation: all rejected.
+        assert!(decode_outboard(&root, 8192, &bytes).is_none());
+        assert!(decode_outboard(&[0u8; 32], 4096, &bytes).is_none());
+        assert!(decode_outboard(&root, 4096, &bytes[..bytes.len() - 1]).is_none());
     }
 
     #[tokio::test]

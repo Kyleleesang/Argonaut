@@ -5,5 +5,11 @@
 
 pub mod blobs;
 pub mod chain;
+pub mod channel_auth;
 pub mod protocol;
 pub mod responder;
+pub mod retry;
+pub mod secrets;
+pub mod settler;
+pub mod vouchers;
+pub mod watchtower;

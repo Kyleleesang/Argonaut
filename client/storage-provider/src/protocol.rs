@@ -23,23 +23,16 @@
 //! verification is a real improvement (catches corruption before the whole
 //! transfer completes) left for a later pass.
 //!
-//! **Known gap, not a silent one: `RetrievalHandler` does not verify
-//! `RetrievalRequest::sig` at all.** It checks that the claimed
-//! `voucher.cumulative` covers strides served so far (the metering logic),
-//! but never confirms the signature is real or belongs to the channel's
-//! actual `from` account -- so as implemented, anyone who knows a
-//! `channel_id` and sends an unsigned/garbage `sig` with a big enough
-//! `cumulative` gets served for free (the metering mechanism works; the
-//! authentication of *who* is paying does not exist yet). Fixing this needs
-//! the provider to resolve the channel's `from` account and Falcon key
-//! on-chain (mirroring `pallet_payment_channels::settle`'s own inline-pk /
-//! registry-lookup resolution) before verifying via
-//! `falcon_crypto::verify` -- a real, bounded addition (a second small
-//! chain-backed authority trait, parallel to `ShardAuthority`), just not
-//! done in this pass. Do not treat this protocol as production-safe until
-//! it is.
+//! S-6: `RetrievalHandler` authenticates every request against chain state
+//! (`channel_auth::check_voucher`: channel exists, pays this provider, not
+//! expired, voucher within the deposit, Falcon signature valid under the
+//! payer's registered key) and durably records the best voucher per channel
+//! (`vouchers::VoucherStore`) before serving, so `settler.rs` can collect it.
 
 use crate::blobs::BlobStore;
+use crate::channel_auth::{check_voucher, falcon_verify_voucher, ChannelAuthority, VoucherVerdict};
+use crate::vouchers::VoucherStore;
+use argonaut_runtime::AccountId;
 use argonaut_primitives_storage::{
     BlobRoot, RetrievalRequest, RetrievalResponse, ShardPushRequest, ShardPushResponse,
     VOUCHER_STRIDE,
@@ -98,6 +91,16 @@ pub trait ShardAuthority: Send + Sync {
 
 // ── shard-push (client -> provider) ─────────────────────────────────────────
 
+/// Fixed-width prefix of a SCALE-encoded `ShardPushRequest`:
+/// `deal_id: u64` (8 bytes LE) then `shard_idx: u16` (2 bytes LE).
+const PUSH_HEADER_LEN: usize = 10;
+
+fn parse_push_header(h: &[u8; PUSH_HEADER_LEN]) -> (u64, u16) {
+    let mut d = [0u8; 8];
+    d.copy_from_slice(&h[..8]);
+    (u64::from_le_bytes(d), u16::from_le_bytes([h[8], h[9]]))
+}
+
 #[derive(Clone)]
 pub struct ShardPushHandler<S: BlobStore + 'static> {
     store: Arc<S>,
@@ -121,17 +124,34 @@ impl<S: BlobStore + 'static> ShardPushHandler<S> {
 impl<S: BlobStore + 'static> ProtocolHandler for ShardPushHandler<S> {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let (mut send, mut recv) = connection.accept_bi().await?;
-        // A shard can legitimately be up to `MAX_SHARDS`-worth of a large
-        // deal's `shard_size`; cap generously rather than hardcode
-        // MAX_PROOF_BYTES (that bound is for bao *proof* slices, not whole
-        // shard payloads).
+        // S-10: header-first. The SCALE encoding of `ShardPushRequest` starts
+        // with `deal_id: u64` and `shard_idx: u16` (fixed width), so read just
+        // those 10 bytes, run the authority check, and only then allocate and
+        // read the (up to 256 MiB) body. An unauthorised peer costs us 14 bytes.
         const MAX_PUSH_BYTES: usize = 256 * 1024 * 1024;
-        let msg = read_msg(&mut recv, MAX_PUSH_BYTES + 4096).await.map_err(accept_err)?;
-        let req = ShardPushRequest::decode(&mut &msg[..]).map_err(AcceptError::from_err)?;
+        let mut len_buf = [0u8; 4];
+        recv.read_exact(&mut len_buf).await.map_err(accept_err)?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len < PUSH_HEADER_LEN || len > MAX_PUSH_BYTES + 4096 {
+            return Err(accept_err(format!("shard-push message length {len} out of range")));
+        }
+        let mut header = [0u8; PUSH_HEADER_LEN];
+        recv.read_exact(&mut header).await.map_err(accept_err)?;
+        let (deal_id, shard_idx) = parse_push_header(&header);
 
-        let response = match self.authority.expected_root(req.deal_id, req.shard_idx).await {
-            None => ShardPushResponse::NotAssigned,
+        let response = match self.authority.expected_root(deal_id, shard_idx).await {
+            None => {
+                // Tell the sender to stop transmitting the body we will never
+                // read, so its write doesn't stall on flow control before it
+                // can see our response.
+                let _ = recv.stop(0u32.into());
+                ShardPushResponse::NotAssigned
+            }
             Some(expected) => {
+                let mut msg = vec![0u8; len];
+                msg[..PUSH_HEADER_LEN].copy_from_slice(&header);
+                recv.read_exact(&mut msg[PUSH_HEADER_LEN..]).await.map_err(accept_err)?;
+                let req = ShardPushRequest::decode(&mut &msg[..]).map_err(AcceptError::from_err)?;
                 let actual = *blake3::hash(&req.bytes).as_bytes();
                 if actual != expected {
                     ShardPushResponse::RootMismatch
@@ -170,14 +190,23 @@ impl<S: BlobStore + 'static> std::fmt::Debug for RetrievalHandler<S> {
 pub struct RetrievalHandler<S: BlobStore + 'static> {
     store: Arc<S>,
     price_per_stride: u128,
+    me: AccountId,
+    channels: Arc<dyn ChannelAuthority>,
+    vouchers: Arc<VoucherStore>,
     /// Bytes served so far, per channel, for the lifetime of this process.
     /// Deliberately in-memory only -- see module doc.
     served: Arc<Mutex<HashMap<u64, u64>>>,
 }
 
 impl<S: BlobStore + 'static> RetrievalHandler<S> {
-    pub fn new(store: Arc<S>, price_per_stride: u128) -> Self {
-        Self { store, price_per_stride, served: Arc::new(Mutex::new(HashMap::new())) }
+    pub fn new(
+        store: Arc<S>,
+        price_per_stride: u128,
+        me: AccountId,
+        channels: Arc<dyn ChannelAuthority>,
+        vouchers: Arc<VoucherStore>,
+    ) -> Self {
+        Self { store, price_per_stride, me, channels, vouchers, served: Arc::new(Mutex::new(HashMap::new())) }
     }
 
     /// `Ok(strides_after_this_request)` if `voucher.cumulative` covers every
@@ -197,6 +226,39 @@ impl<S: BlobStore + 'static> RetrievalHandler<S> {
     }
 }
 
+impl<S: BlobStore + 'static> RetrievalHandler<S> {
+    /// Authenticate, persist the voucher, meter, then serve one stride.
+    async fn respond(&self, req: &RetrievalRequest, length: u32) -> RetrievalResponse {
+        if req.voucher.channel_id != req.channel_id {
+            return RetrievalResponse::PaymentRequired;
+        }
+        let view = self.channels.view(req.channel_id).await;
+        let verdict = check_voucher(view.as_ref(), &self.me, &req.voucher, |pk, v| {
+            falcon_verify_voucher(pk, v, &req.sig)
+        });
+        if verdict != VoucherVerdict::Valid {
+            log::debug!("retrieval refused on channel {}: {verdict:?}", req.channel_id);
+            return RetrievalResponse::PaymentRequired;
+        }
+        // Durable before we serve against it: a crash must not lose a voucher
+        // the client has already been served for.
+        if let Err(e) = self.vouchers.record(req.voucher.clone(), req.sig.clone()) {
+            log::error!("failed to persist voucher for channel {}: {e}", req.channel_id);
+            return RetrievalResponse::PaymentRequired;
+        }
+        if self.check_and_reserve_stride(req.channel_id, req.voucher.cumulative).is_err() {
+            return RetrievalResponse::PaymentRequired;
+        }
+        match self.store.read_range(&req.root, req.offset, length).await {
+            Ok(bytes) => RetrievalResponse::Data(bytes),
+            Err(e) => {
+                log::warn!("retrieval read_range failure: {e:#}");
+                RetrievalResponse::NoSuchBlob
+            }
+        }
+    }
+}
+
 impl<S: BlobStore + 'static> ProtocolHandler for RetrievalHandler<S> {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let (mut send, mut recv) = connection.accept_bi().await?;
@@ -210,22 +272,7 @@ impl<S: BlobStore + 'static> ProtocolHandler for RetrievalHandler<S> {
             let req = RetrievalRequest::decode(&mut &msg[..]).map_err(AcceptError::from_err)?;
             let length = req.length.min(VOUCHER_STRIDE as u32);
 
-            let response = if self
-                .check_and_reserve_stride(req.channel_id, req.voucher.cumulative)
-                .is_err()
-            {
-                RetrievalResponse::PaymentRequired
-            } else if req.voucher.channel_id != req.channel_id {
-                RetrievalResponse::PaymentRequired
-            } else {
-                match self.store.read_range(&req.root, req.offset, length).await {
-                    Ok(bytes) => RetrievalResponse::Data(bytes),
-                    Err(e) => {
-                        log::warn!("retrieval read_range failure: {e:#}");
-                        RetrievalResponse::NoSuchBlob
-                    }
-                }
-            };
+            let response = self.respond(&req, length).await;
 
             write_msg(&mut send, &response.encode())
                 .await
@@ -234,5 +281,19 @@ impl<S: BlobStore + 'static> ProtocolHandler for RetrievalHandler<S> {
         send.finish().map_err(AcceptError::from_err)?;
         connection.closed().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_header_matches_the_scale_encoding_prefix() {
+        let req = ShardPushRequest { deal_id: 0x0102_0304_0506_0708, shard_idx: 0x0A0B, bytes: vec![1, 2, 3] };
+        let enc = req.encode();
+        let mut h = [0u8; PUSH_HEADER_LEN];
+        h.copy_from_slice(&enc[..PUSH_HEADER_LEN]);
+        assert_eq!(parse_push_header(&h), (0x0102_0304_0506_0708, 0x0A0B));
     }
 }
