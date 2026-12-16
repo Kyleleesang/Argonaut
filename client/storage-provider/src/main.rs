@@ -21,6 +21,7 @@ use argonaut_storage_provider::protocol::{
     RetrievalHandler, ShardAuthority, ShardPushHandler, RETRIEVAL_ALPN, SHARD_PUSH_ALPN,
 };
 use argonaut_storage_provider::responder::{HeldAssignment, Responder};
+use argonaut_storage_provider::retry::RetryPolicy;
 use clap::{Parser, Subcommand};
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
@@ -149,7 +150,7 @@ fn load_or_generate_iroh_secret(data_dir: &std::path::Path) -> anyhow::Result<Se
 /// first pass; a busy provider might want to cache deal params locally
 /// later.
 struct ChainBackedAuthority {
-    chain: ChainHandle,
+    chain: Arc<ChainHandle>,
     me: AccountId,
 }
 
@@ -236,7 +237,7 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     let my_addr: SocketAddr = format!("{}:{}", args.advertise_host, bound.port()).parse()?;
     log::info!("iroh endpoint {my_iroh_id} bound {bound}, advertising {my_addr}");
 
-    let chain = ChainHandle::connect(&args.rpc_url).await?;
+    let chain = Arc::new(ChainHandle::connect(&args.rpc_url).await?);
 
     if chain.provider_info(&account).await?.is_none() {
         log::info!("not yet registered, registering (bootstrap mode)");
@@ -272,11 +273,9 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         }
     }
 
-    // A second, independent connection -- `ChainClient` isn't `Clone` (see
-    // its own doc comment), and the authority check runs concurrently with
-    // the responder loop's own chain calls.
-    let authority_chain = ChainHandle::connect(&args.rpc_url).await?;
-    let authority = Arc::new(ChainBackedAuthority { chain: authority_chain, me: account.clone() });
+    // One shared, reconnecting handle (`ChainHandle` serialises extrinsic
+    // submissions internally, so concurrent loops can't reuse a nonce).
+    let authority = Arc::new(ChainBackedAuthority { chain: chain.clone(), me: account.clone() });
     let shard_push = ShardPushHandler::new(blobs.clone(), authority);
     let retrieval = RetrievalHandler::new(blobs.clone(), args.price_per_stride);
     let router = Router::builder(endpoint)
@@ -292,13 +291,14 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         .collect();
 
     let responder = Responder {
-        chain,
+        chain: chain.clone(),
         blobs,
         held,
         signer_account: account,
         signing_key,
         epoch_duration_blocks: args.epoch_duration_blocks,
         poll_interval: Duration::from_secs(args.poll_interval_secs),
+        retry: RetryPolicy::default(),
     };
 
     log::info!("responder loop starting (poll every {}s)", args.poll_interval_secs);

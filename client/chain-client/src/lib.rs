@@ -70,6 +70,12 @@ impl ChainClient {
         Ok(Self { ws })
     }
 
+    /// `false` once the underlying websocket has died; every later request
+    /// on this client would fail, so callers should open a fresh one.
+    pub fn is_connected(&self) -> bool {
+        self.ws.is_connected()
+    }
+
     /// The finalized head's hash and block number -- used both as the
     /// `CheckEra` checkpoint and as a general chain-tip query. There is no
     /// separate "best" to track: Prism-backed blocks import
