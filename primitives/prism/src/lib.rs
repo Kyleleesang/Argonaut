@@ -402,6 +402,9 @@ pub fn verify_merkle_proof(root: &H256, leaf: &H256, proof: &MerkleProof) -> boo
 /// Errors returned by `validate_block`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ValidationError {
+    /// N-8: the header's miner-declared `difficulty` differs from the
+    /// network's `params.difficulty`.
+    DifficultyMismatch,
     /// block_hash > difficulty.
     PowCheckFailed,
     /// The sortition range of the hash does not match the claimed content type.
@@ -436,6 +439,19 @@ pub const MAX_TX_BLOCK_BYTES: usize = 32 * 1024;
 /// Checks: PoW, sortition consistency, Merkle proofs, content-specific sanity.
 pub fn validate_block(block: &PrismBlock, params: &Params) -> Result<Validated, ValidationError> {
     let hash = block_hash(&block.header);
+
+    // N-8: `header.difficulty` is miner-declared, and the PoW check below
+    // compares against it, so it must itself be pinned to the network value
+    // (sortition already enforces the real threshold via `params.f_*`, but a
+    // header advertising a different difficulty is malformed regardless).
+    // This compares against the *static* params only. TODO(B-11): once
+    // difficulty is derived per epoch from the canonical confirmed-leader
+    // sequence, compare against that epoch's value instead. While
+    // `retarget_enabled` (off by default, never set by the node) local params
+    // may legitimately drift per node, so the check is skipped then.
+    if !params.retarget_enabled && block.header.difficulty != params.difficulty {
+        return Err(ValidationError::DifficultyMismatch);
+    }
 
     // PoW check
     if U256::from_big_endian(hash.as_bytes()) > block.header.difficulty {
@@ -745,6 +761,28 @@ mod tests {
         assert!(validate_block(&a, &params).is_ok());
         assert_eq!(validate_block(&b_at_0, &params).err(), Some(ValidationError::ContentProofWrongIndex));
         assert_eq!(validate_block(&b_at_m, &params).err(), Some(ValidationError::InvalidContentProof));
+    }
+
+    /// N-8: a header whose declared difficulty differs from `params` is
+    /// rejected up front; the honest header still validates.
+    #[test]
+    fn n8_header_difficulty_must_match_params() {
+        let m = 3usize;
+        let params = fast_params(m as u16);
+        let parents = honest_parents(m);
+        let contents: Vec<BlockContent> = (0..m + 2).map(|s| content_for_slot(m, s)).collect();
+        let header = mine_header(&parents, &contents, &params, m);
+        let ok = assemble(header, &parents, &contents, parents[m], contents[m].clone(), m, m);
+        assert!(validate_block(&ok, &params).is_ok());
+
+        let mut bad = ok.clone();
+        bad.header.difficulty = params.difficulty - U256::one();
+        assert_eq!(validate_block(&bad, &params).err(), Some(ValidationError::DifficultyMismatch));
+
+        // With retargeting on, local params may drift, so the check is skipped.
+        let mut drifting = params.clone();
+        drifting.retarget_enabled = true;
+        assert_ne!(validate_block(&bad, &drifting).err(), Some(ValidationError::DifficultyMismatch));
     }
 
     #[test]

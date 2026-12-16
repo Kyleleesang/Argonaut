@@ -419,6 +419,71 @@ fn same_tx_within_one_level_is_emitted_once() {
     assert_eq!(out[0].txs, vec![vec![7], vec![8], vec![9]]);
 }
 
+/// N-5: a diamond (P3 -> {P1, P2}, P2 -> P1) is walked in the same pre-order
+/// the old recursive DFS used, with the shared ancestor visited once.
+#[test]
+fn n5_diamond_walk_order_is_preorder_with_single_visit() {
+    let (_dir, mut chain, db) = setup();
+    let genesis = chain.proposer_genesis;
+    let mut tx_hashes = Vec::new();
+    for i in 1..=3u8 {
+        let t = tx_block(i as u64, genesis, vec![vec![i]]);
+        tx_hashes.push(block_hash(&t.header));
+        chain.insert_block(t);
+    }
+    let p1 = proposer_block(10, genesis, vec![tx_hashes[0]], vec![]);
+    let p1_hash = block_hash(&p1.header);
+    chain.insert_block(p1);
+    let p2 = proposer_block(11, p1_hash, vec![tx_hashes[1]], vec![p1_hash]);
+    let p2_hash = block_hash(&p2.header);
+    chain.insert_block(p2);
+    let p3 = proposer_block(12, p2_hash, vec![tx_hashes[2]], vec![p1_hash, p2_hash]);
+    let p3_hash = block_hash(&p3.header);
+    chain.insert_block(p3);
+
+    let ledger = PrismLedger::new(db);
+    let (txs, _) = ledger.build_ledger_delta_for_leader(&chain, 3, &p3_hash).expect("delta");
+    // p3's own tx (3), then p1's (1), then p2's (2); p2's ref to p1 is a revisit.
+    assert_eq!(txs, vec![vec![3], vec![1], vec![2]]);
+}
+
+/// N-5: a 20k-deep `prop_refs` chain with no earlier confirmed leader on it
+/// (so nothing truncates the walk) must be walked without recursion. The old
+/// recursive `expand_proposer_tx_refs` used one stack frame per level.
+#[test]
+fn n5_deep_prop_refs_chain_is_walked_iteratively() {
+    const DEPTH: u64 = 20_000;
+    let (_dir, mut chain, db) = setup();
+    let genesis = chain.proposer_genesis;
+
+    let first_tx = tx_block(900_001, genesis, vec![vec![1]]);
+    let first_tx_hash = block_hash(&first_tx.header);
+    chain.insert_block(first_tx);
+    let last_tx = tx_block(900_002, genesis, vec![vec![2]]);
+    let last_tx_hash = block_hash(&last_tx.header);
+    chain.insert_block(last_tx);
+
+    let mut prev = genesis;
+    for i in 1..=DEPTH {
+        let tx_refs = if i == 1 {
+            vec![first_tx_hash]
+        } else if i == DEPTH {
+            vec![last_tx_hash]
+        } else {
+            vec![]
+        };
+        let prop_refs = if i == 1 { vec![] } else { vec![prev] };
+        let p = proposer_block(i, prev, tx_refs, prop_refs);
+        prev = block_hash(&p.header);
+        chain.insert_block(p);
+    }
+    assert_eq!(chain.proposer_level(&prev), Some(DEPTH));
+
+    let ledger = PrismLedger::new(db);
+    let (txs, _) = ledger.build_ledger_delta_for_leader(&chain, DEPTH, &prev).expect("delta");
+    assert_eq!(txs, vec![vec![2], vec![1]]);
+}
+
 // R-5: a missing tx-block body halts the ledger without advancing or
 // persisting anything for that level.
 #[test]

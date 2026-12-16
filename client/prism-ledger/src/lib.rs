@@ -270,14 +270,7 @@ impl PrismLedger {
         let timestamp_ms = leader_block.header.timestamp_ms;
 
         let mut tx_block_hashes = Vec::new();
-        self.expand_proposer_tx_refs(
-            chain,
-            level,
-            leader_hash,
-            true,
-            &mut tx_block_hashes,
-            &mut HashSet::new(),
-        )?;
+        self.expand_proposer_tx_refs(chain, level, leader_hash, &mut tx_block_hashes)?;
 
         let mut seen: HashSet<[u8; 32]> = HashSet::new();
         let mut result = Vec::new();
@@ -299,49 +292,57 @@ impl PrismLedger {
         Ok((result, timestamp_ms))
     }
 
-    /// DFS over a proposer's `prop_refs`, collecting every reachable
-    /// `tx_refs` entry in visitation order. `visited` prevents re-walking a
-    /// proposer reachable via multiple paths (the proposer DAG can have
-    /// diamonds: two proposers both referencing a common ancestor).
+    /// DFS from `root` over `prop_refs`, collecting every reachable
+    /// `tx_refs` entry in pre-order visitation order. `visited` prevents
+    /// re-walking a proposer reachable via multiple paths (the proposer DAG
+    /// can have diamonds: two proposers both referencing a common ancestor).
     /// R-5: a proposer body that fails to load is an `Err`, not a skip.
+    ///
+    /// N-5: iterative (explicit stack), so a long `prop_refs` chain cannot
+    /// overflow the call stack. Behaviour is identical to the former
+    /// recursion: a proposer's `prop_refs` are pushed in reverse so they pop
+    /// in their original order, and each is checked against `visited` when it
+    /// is popped -- i.e. after every earlier sibling's whole subtree has been
+    /// walked, exactly when the recursive version checked it.
     fn expand_proposer_tx_refs(
         &self,
         chain: &PrismChain,
         level: u64,
-        proposer_hash: &H256,
-        is_root: bool,
+        root: &H256,
         tx_block_hashes: &mut Vec<H256>,
-        visited: &mut HashSet<H256>,
     ) -> Result<(), String> {
-        if !visited.insert(*proposer_hash) {
-            return Ok(());
-        }
-        // R-6: stop at an earlier level's confirmed leader (see caller doc).
-        if !is_root {
-            if let Some(l) = chain.proposer_level(proposer_hash) {
-                if l < level
-                    && self
-                        .db
-                        .get_h256(columns::PROPOSER_LEADER_SEQUENCE, &l.to_le_bytes())
-                        .ok()
-                        .flatten()
-                        == Some(*proposer_hash)
-                {
-                    return Ok(());
+        let mut visited: HashSet<H256> = HashSet::new();
+        // (proposer hash, is_root)
+        let mut stack: Vec<(H256, bool)> = vec![(*root, true)];
+        while let Some((proposer_hash, is_root)) = stack.pop() {
+            if !visited.insert(proposer_hash) {
+                continue;
+            }
+            // R-6: stop at an earlier level's confirmed leader (see caller doc).
+            if !is_root {
+                if let Some(l) = chain.proposer_level(&proposer_hash) {
+                    if l < level
+                        && self
+                            .db
+                            .get_h256(columns::PROPOSER_LEADER_SEQUENCE, &l.to_le_bytes())
+                            .ok()
+                            .flatten()
+                            == Some(proposer_hash)
+                    {
+                        continue;
+                    }
                 }
             }
-        }
-        let block = self
-            .db
-            .get_block(proposer_hash)
-            .map_err(|e| format!("db error loading proposer {proposer_hash:?}: {e:?}"))?
-            .ok_or_else(|| format!("proposer {proposer_hash:?} body missing"))?;
-        if let BlockContent::Proposer { tx_refs, prop_refs } = block.content {
-            for r in &tx_refs {
-                tx_block_hashes.push(*r);
-            }
-            for r in &prop_refs {
-                self.expand_proposer_tx_refs(chain, level, r, false, tx_block_hashes, visited)?;
+            let block = self
+                .db
+                .get_block(&proposer_hash)
+                .map_err(|e| format!("db error loading proposer {proposer_hash:?}: {e:?}"))?
+                .ok_or_else(|| format!("proposer {proposer_hash:?} body missing"))?;
+            if let BlockContent::Proposer { tx_refs, prop_refs } = block.content {
+                tx_block_hashes.extend(tx_refs.iter().copied());
+                for r in prop_refs.iter().rev() {
+                    stack.push((*r, false));
+                }
             }
         }
         Ok(())
