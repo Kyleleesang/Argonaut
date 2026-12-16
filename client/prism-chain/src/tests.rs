@@ -124,6 +124,41 @@ fn proposers_at_level_includes_siblings_never_added_to_unvoted_levels() {
     assert_eq!(chain.proposers_at_level(2), Vec::<H256>::new());
 }
 
+/// N-7: the level index is derived, not checkpointed -- after a restart from a
+/// checkpoint it must be rebuilt, and `leader_at_level` must still use it.
+#[test]
+fn n7_level_index_is_rebuilt_from_checkpoint() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let db = std::sync::Arc::new(PrismDb::open(dir.path()).expect("open PrismDb"));
+    let mut chain = PrismChain::with_db(params(), db.clone());
+    let pg = chain.proposer_genesis;
+    let a = proposer_block(1, pg, vec![], vec![]);
+    let a_hash = block_hash(&a.header);
+    let b = proposer_block(2, pg, vec![], vec![]);
+    let b_hash = block_hash(&b.header);
+    let c = proposer_block(3, a_hash, vec![], vec![]);
+    let c_hash = block_hash(&c.header);
+    chain.insert_block(a);
+    chain.insert_block(b);
+    chain.insert_block(c);
+    // One vote for `b` so it wins level 1.
+    let v = voter_block(77, 0, chain.voter_genesis[0], vec![b_hash]);
+    chain.insert_block(v);
+    assert_eq!(chain.leader_at_level(1), Some(b_hash));
+    chain.checkpoint_now();
+
+    let recovered = PrismChain::with_db(params(), db);
+    let mut lvl1 = recovered.proposers_at_level(1);
+    lvl1.sort();
+    let mut expected = vec![a_hash, b_hash];
+    expected.sort();
+    assert_eq!(lvl1, expected);
+    assert_eq!(recovered.proposers_at_level(2), vec![c_hash]);
+    assert_eq!(recovered.proposers_at_level(0), vec![recovered.proposer_genesis]);
+    assert_eq!(recovered.leader_at_level(1), Some(b_hash));
+    assert_eq!(recovered.leader_at_level(5), None);
+}
+
 #[test]
 fn tx_block_referenced_by_proposer_becomes_referenced() {
     let mut chain = PrismChain::new(params());

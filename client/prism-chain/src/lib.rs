@@ -140,6 +140,11 @@ pub struct PrismChain {
     /// `votes` + `proposer_meta` on checkpoint load.
     vote_index: HashMap<(u16, u64), (H256, u64)>,
     proposer_meta: HashMap<H256, ProposerMeta>,
+    /// N-7: level -> every known proposer at that level (genesis at level 0),
+    /// in insertion order. Derived purely from `proposer_meta`, so it is NOT
+    /// checkpointed: `load_checkpoint` rebuilds it (no version bump).
+    /// `proposer_meta` is never pruned, so the index needs no prune hook.
+    proposers_by_level: HashMap<u64, Vec<H256>>,
     db: Option<Arc<PrismDb>>,
     /// B-2: rolling-window difficulty retarget, fed one timestamp per
     /// accepted block (any content type -- see `observe_for_retarget`).
@@ -234,6 +239,8 @@ impl PrismChain {
 
         let mut proposer_meta = HashMap::new();
         proposer_meta.insert(proposer_genesis, ProposerMeta { level: 0 });
+        let mut proposers_by_level: HashMap<u64, Vec<H256>> = HashMap::new();
+        proposers_by_level.entry(0).or_default().push(proposer_genesis);
 
         let voter_tips: Vec<(H256, u64)> = voter_genesis.iter().map(|&g| (g, 0)).collect();
 
@@ -258,6 +265,7 @@ impl PrismChain {
             voter_meta,
             vote_index: HashMap::new(),
             proposer_meta,
+            proposers_by_level,
             db: None,
             retarget: DifficultyRetarget::new(),
             replaying: false,
@@ -371,6 +379,15 @@ impl PrismChain {
         self.proposer_best_level = cp.proposer_best_level;
         self.voter_meta = cp.voter_meta.into_iter().collect();
         self.proposer_meta = cp.proposer_meta.into_iter().collect();
+        // N-7: rebuild the level index (sorted by hash so the order is
+        // deterministic regardless of `HashMap` iteration order).
+        self.proposers_by_level.clear();
+        for (hash, meta) in &self.proposer_meta {
+            self.proposers_by_level.entry(meta.level).or_default().push(*hash);
+        }
+        for hashes in self.proposers_by_level.values_mut() {
+            hashes.sort_unstable();
+        }
         self.votes = cp
             .votes
             .into_iter()
@@ -709,7 +726,9 @@ impl PrismChain {
     fn insert_proposer(&mut self, hash: H256, parent: H256) {
         let parent_level = self.proposer_meta.get(&parent).map(|m| m.level).unwrap_or(0);
         let level = parent_level + 1;
-        self.proposer_meta.insert(hash, ProposerMeta { level });
+        if self.proposer_meta.insert(hash, ProposerMeta { level }).is_none() {
+            self.proposers_by_level.entry(level).or_default().push(hash);
+        }
 
         if level > self.proposer_best_level {
             self.proposer_best_level = level;
@@ -946,11 +965,8 @@ impl PrismChain {
     /// about every proposer *contending* at a level, not just the one
     /// honest miners default to voting for.
     pub fn proposers_at_level(&self, level: u64) -> Vec<H256> {
-        self.proposer_meta
-            .iter()
-            .filter(|(_, meta)| meta.level == level)
-            .map(|(hash, _)| *hash)
-            .collect()
+        // N-7: O(proposers at this level) via `proposers_by_level`.
+        self.proposers_by_level.get(&level).cloned().unwrap_or_default()
     }
 
     /// The current leader at `level`: the proposer at that level with the
@@ -963,11 +979,12 @@ impl PrismChain {
     /// chain, so it can still change as more votes arrive. That distinction
     /// (and the per-vote depth tracking it needs) is B3's job.
     pub fn leader_at_level(&self, level: u64) -> Option<H256> {
-        let totals = self.vote_totals();
-        self.proposer_meta
+        // N-7: only this level's proposers, reading `votes` directly instead
+        // of rebuilding the whole `vote_totals()` map.
+        self.proposers_by_level
+            .get(&level)?
             .iter()
-            .filter(|(_, meta)| meta.level == level)
-            .map(|(hash, _)| (*hash, totals.get(hash).copied().unwrap_or(0)))
+            .map(|hash| (*hash, self.votes.get(hash).map_or(0, |v| v.total())))
             .max_by_key(|(hash, votes)| (*votes, *hash))
             .map(|(hash, _)| hash)
     }
