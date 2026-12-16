@@ -17,15 +17,15 @@ use argonaut_primitives_prism::{
 };
 use argonaut_prism_db::{columns, BlockStatus, PrismDb};
 use parity_scale_codec::{Decode, Encode};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 /// B-13: caps `PrismChain::orphans`. Without this, a PoW-valid block whose
 /// parent/refs never arrive sits in memory forever -- the attacker still
 /// pays real PoW per entry (not a cheap DoS), but it's unbounded and
 /// permanent, a slow memory leak on any long-lived node. `orphan_order`
-/// (insertion order) is what lets eviction be O(1) instead of scanning the
-/// whole map for "oldest".
+/// (insertion order) is what lets eviction avoid scanning the whole map for
+/// "oldest".
 const MAX_ORPHANS: usize = 10_000;
 
 /// Per-proposer votes, one per voter chain that has cast one, keyed by chain
@@ -113,10 +113,21 @@ pub struct PrismChain {
     pub votes: HashMap<H256, VoteInfo>,
     /// Blocks waiting on missing parent or refs (hash → block).
     pub orphans: HashMap<H256, PrismBlock>,
-    /// B-13: `orphans`' insertion order, for O(1) oldest-first eviction once
-    /// `orphans.len() >= MAX_ORPHANS`. Kept in sync with `orphans` at every
-    /// insert (`insert_orphan`) and every removal (`drain_orphans`).
-    orphan_order: VecDeque<H256>,
+    /// B-13 / N-4: `orphans`' insertion order (monotonic sequence number ->
+    /// hash), used to pick an eviction victim once `orphans.len() >= MAX_ORPHANS`.
+    /// A `BTreeMap` (not a `VecDeque`) so removing a resolved orphan from the
+    /// middle is O(log n) instead of an O(n) `retain`. Kept in sync with
+    /// `orphans` and `orphan_seq` by `insert_orphan` / `remove_orphan` only.
+    orphan_order: BTreeMap<u64, H256>,
+    /// N-4: reverse of `orphan_order` (orphan hash -> its sequence number).
+    orphan_seq: HashMap<H256, u64>,
+    next_orphan_seq: u64,
+    /// N-4: missing dependency -> orphans waiting on it. Registered at
+    /// `insert_orphan` for every dependency that was missing at that moment,
+    /// and unregistered (all of the orphan's deps) in `remove_orphan`. Lets
+    /// `drain_orphans_from` visit only the orphans an accepted block could
+    /// have unblocked, instead of scanning the whole pool.
+    orphan_waiters: HashMap<H256, HashSet<H256>>,
     /// N-3: hashes of orphans dropped by the `MAX_ORPHANS` cap since the
     /// last `take_evicted_orphans`, so the network layer can forget them from
     /// its seen-cache and let a re-gossip actually be re-processed.
@@ -239,7 +250,10 @@ impl PrismChain {
             level_proposer: BTreeMap::new(),
             votes: HashMap::new(),
             orphans: HashMap::new(),
-            orphan_order: VecDeque::new(),
+            orphan_order: BTreeMap::new(),
+            orphan_seq: HashMap::new(),
+            next_orphan_seq: 0,
+            orphan_waiters: HashMap::new(),
             evicted_orphans: Vec::new(),
             voter_meta,
             vote_index: HashMap::new(),
@@ -275,8 +289,8 @@ impl PrismChain {
     /// re-derive state from bodies that no longer exist). Feeding order
     /// still doesn't matter: every dependency of a stored block is itself
     /// guaranteed to be in the stored set (or already covered by the
-    /// checkpoint), and `insert_block`'s orphan-cascade (`drain_orphans`,
-    /// called after every acceptance, recursively) resolves the remainder
+    /// checkpoint), and `insert_block`'s orphan-cascade (`drain_orphans_from`,
+    /// called after every acceptance, iteratively) resolves the remainder
     /// to a fixed point regardless of the order it's fed in -- the same
     /// argument as before, just starting from a non-empty base state.
     ///
@@ -412,7 +426,7 @@ impl PrismChain {
     /// Feed a newly-*accepted* block's timestamp to the difficulty retarget
     /// (B-2). Must be called exactly once per accepted block -- not from an
     /// orphaning path, and not for a block that's about to be orphaned,
-    /// since `drain_orphans` re-runs `insert_block` for a block once its
+    /// since `drain_orphans_from` re-runs `insert_block_inner` for a block once its
     /// deps arrive, which would double-count it here if this were called
     /// unconditionally at `insert_block`'s entry instead of from each
     /// content-type's "accepted" arm.
@@ -440,23 +454,106 @@ impl PrismChain {
         std::mem::take(&mut self.evicted_orphans)
     }
 
-    /// B-13: insert into `orphans`, evicting the single oldest entry first if
-    /// already at `MAX_ORPHANS`. A block PoW-valid enough to reach here but
-    /// evicted is simply lost (its sender may re-gossip it, or it resolves if
-    /// its parent/refs arrive before it's evicted) -- acceptable: the cap
-    /// exists precisely so no single unresolvable chain of orphans can grow
-    /// without bound.
+    /// B-13 / N-4: insert into `orphans`, evicting one entry first if already
+    /// at `MAX_ORPHANS` (see `pick_eviction_victim`). A block PoW-valid enough
+    /// to reach here but evicted is simply lost (its sender may re-gossip it,
+    /// or it resolves if its parent/refs arrive before it's evicted) --
+    /// acceptable: the cap exists precisely so no single unresolvable chain of
+    /// orphans can grow without bound.
+    ///
+    /// Registers the orphan in `orphan_waiters` under every dependency that is
+    /// missing right now.
     fn insert_orphan(&mut self, hash: H256, block: PrismBlock) {
+        if self.orphans.contains_key(&hash) {
+            return;
+        }
         if self.orphans.len() >= MAX_ORPHANS {
-            if let Some(oldest) = self.orphan_order.pop_front() {
-                self.orphans.remove(&oldest);
+            if let Some(victim) = self.pick_eviction_victim() {
+                self.remove_orphan(&victim);
                 if self.evicted_orphans.len() < MAX_ORPHANS {
-                    self.evicted_orphans.push(oldest);
+                    self.evicted_orphans.push(victim);
                 }
             }
         }
+        for (dep, known) in self.orphan_deps(&block) {
+            if !known {
+                self.orphan_waiters.entry(dep).or_default().insert(hash);
+            }
+        }
+        let seq = self.next_orphan_seq;
+        self.next_orphan_seq += 1;
+        self.orphan_order.insert(seq, hash);
+        self.orphan_seq.insert(hash, seq);
         self.orphans.insert(hash, block);
-        self.orphan_order.push_back(hash);
+    }
+
+    /// N-4: which orphan to drop when the pool is full. Plain oldest-first
+    /// would evict the *root* of a pending chain when ancestors arrive first,
+    /// stranding every descendant. So: the oldest orphan that no other orphan
+    /// is waiting on (a leaf -- dropping it strands nothing and it can simply
+    /// be re-fetched), looking at only the oldest `EVICTION_SCAN` entries to
+    /// stay O(1); if every one of those has waiters, fall back to the very
+    /// oldest. (During a tip-first backfill the oldest leaf is the tip, which
+    /// is again the cheapest thing to lose and to re-request.)
+    fn pick_eviction_victim(&self) -> Option<H256> {
+        const EVICTION_SCAN: usize = 64;
+        let mut oldest: Option<H256> = None;
+        for (_, h) in self.orphan_order.iter().take(EVICTION_SCAN) {
+            if oldest.is_none() {
+                oldest = Some(*h);
+            }
+            if self.orphan_waiters.get(h).map_or(true, |w| w.is_empty()) {
+                return Some(*h);
+            }
+        }
+        oldest
+    }
+
+    /// N-4: remove an orphan and every piece of bookkeeping that refers to it.
+    fn remove_orphan(&mut self, hash: &H256) -> Option<PrismBlock> {
+        let block = self.orphans.remove(hash)?;
+        if let Some(seq) = self.orphan_seq.remove(hash) {
+            self.orphan_order.remove(&seq);
+        }
+        for (dep, _) in self.orphan_deps(&block) {
+            if let Some(set) = self.orphan_waiters.get_mut(&dep) {
+                set.remove(hash);
+                if set.is_empty() {
+                    self.orphan_waiters.remove(&dep);
+                }
+            }
+        }
+        Some(block)
+    }
+
+    /// N-4: every dependency `block` needs before it can be accepted, paired
+    /// with whether it is satisfied right now. These are exactly the readiness
+    /// conditions `insert_block_inner` checks (proposer: `parent`, `tx_refs`,
+    /// `prop_refs`; voter: `voter_parent` and every voted proposer; transaction:
+    /// none), so an orphan is ready iff every entry is `true`.
+    fn orphan_deps(&self, block: &PrismBlock) -> Vec<(H256, bool)> {
+        let mut deps = Vec::new();
+        match &block.content {
+            BlockContent::Proposer { tx_refs, prop_refs } => {
+                deps.push((block.parent, self.proposer_meta.contains_key(&block.parent)));
+                for r in tx_refs {
+                    deps.push((*r, self.known_tx_blocks.contains(r)));
+                }
+                for r in prop_refs {
+                    deps.push((*r, self.proposer_meta.contains_key(r)));
+                }
+            }
+            BlockContent::Voter { voter_parent, votes, .. } => {
+                deps.push((*voter_parent, self.voter_meta.contains_key(voter_parent)));
+                // R-4b: genesis is never "known" as a vote target but
+                // `insert_block_inner` rejects it outright, so count it ready.
+                for v in votes {
+                    deps.push((*v, self.proposer_meta.contains_key(v) || *v == self.proposer_genesis));
+                }
+            }
+            BlockContent::Transaction { .. } => {}
+        }
+        deps
     }
 
     /// Main entry point — idempotent block insertion.
@@ -464,9 +561,22 @@ impl PrismChain {
     /// Returns missing refs (to fetch from peers) and whether confirmation
     /// may have advanced (to wake prism-ledger).
     ///
-    /// Always re-drains the orphan pool after every insertion to avoid
+    /// After the insertion, orphans that were waiting on this block are
+    /// resolved iteratively (`drain_orphans_from`) to avoid
     /// dependency-resolution deadlocks.
     pub fn insert_block(&mut self, block: PrismBlock) -> InsertOutcome {
+        let hash = block_hash(&block.header);
+        // A fresh copy supersedes one parked in the orphan pool (otherwise it
+        // could be accepted twice, once now and once when its deps resolve).
+        self.remove_orphan(&hash);
+        let outcome = self.insert_block_inner(block);
+        self.drain_orphans_from(hash);
+        outcome
+    }
+
+    /// Classify and apply one block, without touching the orphan cascade.
+    /// Non-recursive: `drain_orphans_from` drives the cascade with a worklist.
+    fn insert_block_inner(&mut self, block: PrismBlock) -> InsertOutcome {
         let hash = block_hash(&block.header);
         let timestamp_ms = block.header.timestamp_ms;
         let mut outcome = InsertOutcome::default();
@@ -569,9 +679,6 @@ impl PrismChain {
             }
         }
 
-        // Always re-check orphans after every insert — failing to do so causes
-        // unresolvable dependency-resolution deadlocks.
-        self.drain_orphans();
         outcome
     }
 
@@ -719,7 +826,7 @@ impl PrismChain {
     /// we do not have at all -- the source of truth for "ancestors we still
     /// need to fetch".
     ///
-    /// Uses the same readiness conditions as `drain_orphans` (proposer:
+    /// Uses the same readiness conditions as `orphan_deps` (proposer:
     /// `parent`, `tx_refs`, `prop_refs`; voter: `voter_parent`; transaction:
     /// none), then keeps only refs that fail `has_block` -- so a ref that is
     /// itself an orphan is excluded (its own missing deps are reported via
@@ -764,47 +871,33 @@ impl PrismChain {
         out
     }
 
-    /// Drain orphans whose dependencies are now satisfied.
-    fn drain_orphans(&mut self) {
-        let resolved: Vec<H256> = self
-            .orphans
-            .iter()
-            .filter_map(|(hash, block)| {
-                let ready = match &block.content {
-                    BlockContent::Proposer { tx_refs, prop_refs } => {
-                        self.proposer_meta.contains_key(&block.parent)
-                            && tx_refs.iter().all(|r| self.known_tx_blocks.contains(r))
-                            && prop_refs.iter().all(|r| self.proposer_meta.contains_key(r))
-                    }
-                    BlockContent::Voter { voter_parent, votes, .. } => {
-                        // R-4b: also wait for every voted proposer (genesis is
-                        // never known; `insert_block` rejects it outright).
-                        self.voter_meta.contains_key(voter_parent)
-                            && votes
-                                .iter()
-                                .all(|v| self.proposer_meta.contains_key(v) || *v == self.proposer_genesis)
-                    }
-                    BlockContent::Transaction { .. } => true,
+    /// N-4: resolve orphans unblocked by `accepted` (the hash of a block just
+    /// passed to `insert_block_inner`), and transitively by each orphan that
+    /// resolves in turn. Iterative worklist (no recursion, so depth is not
+    /// bounded by the stack) driven by `orphan_waiters` (no whole-pool scan):
+    /// total work is proportional to the number of dependency edges touched.
+    /// If `accepted` was not actually accepted (orphaned/rejected), its
+    /// waiters simply fail the readiness check and stay parked.
+    fn drain_orphans_from(&mut self, accepted: H256) {
+        let mut work: Vec<H256> = vec![accepted];
+        while let Some(done) = work.pop() {
+            let mut waiters: Vec<H256> = match self.orphan_waiters.get(&done) {
+                Some(set) => set.iter().copied().collect(),
+                None => continue,
+            };
+            waiters.sort_unstable();
+            for w in waiters {
+                let ready = match self.orphans.get(&w) {
+                    Some(b) => self.orphan_deps(b).iter().all(|(_, known)| *known),
+                    None => false,
                 };
-                if ready {
-                    Some(*hash)
-                } else {
-                    None
+                if !ready {
+                    continue;
                 }
-            })
-            .collect();
-
-        if resolved.is_empty() {
-            return;
-        }
-        // B-13: keep `orphan_order` in sync -- these hashes are about to
-        // leave `orphans` below, so `insert_orphan`'s eviction bookkeeping
-        // must not still count them.
-        let resolved_set: HashSet<H256> = resolved.iter().copied().collect();
-        self.orphan_order.retain(|h| !resolved_set.contains(h));
-        for h in resolved {
-            if let Some(block) = self.orphans.remove(&h) {
-                self.insert_block(block);
+                if let Some(block) = self.remove_orphan(&w) {
+                    self.insert_block_inner(block);
+                    work.push(w);
+                }
             }
         }
     }

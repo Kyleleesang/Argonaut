@@ -1037,3 +1037,99 @@ fn r4b_last_voted_level_survives_pruning_and_restart() {
     recovered.insert_block(ok);
     assert!(recovered.has_block(&ok_hash));
 }
+
+/// N-4: a 5k-block voter chain delivered tip-first (every block but the last
+/// is an orphan waiting on its parent) must connect completely once the root
+/// arrives. The old `drain_orphans <-> insert_block` mutual recursion went
+/// ~5k frames deep per cascade and rescanned the whole pool at each step;
+/// the worklist drain is iterative and index-driven.
+#[test]
+fn n4_reverse_inserted_5k_voter_chain_connects_without_recursion() {
+    const N: u64 = 5_000;
+    let mut chain = PrismChain::new(params());
+    let g = chain.voter_genesis[0];
+
+    // Build forward (hashes depend only on the nonce here), insert in reverse.
+    let mut blocks = Vec::with_capacity(N as usize);
+    let mut parent = g;
+    for i in 0..N {
+        let b = voter_block(10_000 + i, 0, parent, vec![]);
+        parent = block_hash(&b.header);
+        blocks.push(b);
+    }
+    let tip_hash = parent;
+
+    for (i, b) in blocks.into_iter().enumerate().rev() {
+        let outcome = chain.insert_block(b);
+        if i > 0 {
+            assert_eq!(outcome.missing.len(), 1, "every non-root block is missing exactly its parent");
+        }
+    }
+
+    assert!(chain.orphans.is_empty(), "all {N} blocks must have connected, {} left", chain.orphans.len());
+    assert!(chain.orphan_order.is_empty());
+    assert!(chain.orphan_seq.is_empty());
+    assert!(chain.orphan_waiters.is_empty(), "waiter index must not leak entries");
+    assert_eq!(chain.voter_tips[0], (tip_hash, N));
+    assert_eq!(chain.vote_totals(), chain.recount_votes());
+}
+
+/// N-4: a proposer waiting on both a parent and a tx ref resolves only once
+/// *both* have arrived (the waiter index must re-check full readiness, not
+/// resolve on the first dependency).
+#[test]
+fn n4_orphan_with_two_missing_deps_waits_for_both() {
+    let mut chain = PrismChain::new(params());
+    let pg = chain.proposer_genesis;
+    let tx = tx_block(1, pg);
+    let tx_hash = block_hash(&tx.header);
+    let p1 = proposer_block(2, pg, vec![], vec![]);
+    let p1_hash = block_hash(&p1.header);
+    let p2 = proposer_block(3, p1_hash, vec![tx_hash], vec![]);
+    let p2_hash = block_hash(&p2.header);
+
+    chain.insert_block(p2);
+    assert!(chain.orphans.contains_key(&p2_hash));
+    chain.insert_block(p1);
+    assert!(chain.orphans.contains_key(&p2_hash), "still missing the tx block");
+    chain.insert_block(tx);
+    assert!(!chain.orphans.contains_key(&p2_hash));
+    assert!(chain.proposer_meta.contains_key(&p2_hash));
+    assert!(chain.orphan_waiters.is_empty());
+}
+
+/// N-4: when the pool is full, eviction prefers an orphan nobody is waiting on
+/// over the (older) root of a pending chain, so descendants aren't stranded;
+/// the evicted hash is reported via `take_evicted_orphans` (N-3).
+#[test]
+fn n4_eviction_prefers_leaf_orphans_over_chain_roots() {
+    fn unknown_parent(i: u64) -> H256 {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&(i + 1_000_000).to_le_bytes());
+        H256::from_slice(&bytes)
+    }
+    let mut chain = PrismChain::new(params());
+
+    // `root` is the oldest orphan, and `child` waits on it.
+    let root = voter_block(1, 1, unknown_parent(0), vec![]);
+    let root_hash = block_hash(&root.header);
+    let child = voter_block(2, 1, root_hash, vec![]);
+    let child_hash = block_hash(&child.header);
+    chain.insert_block(root);
+    chain.insert_block(child);
+    for i in 0..9_998u64 {
+        chain.insert_block(voter_block(100 + i, 1, unknown_parent(1 + i), vec![]));
+    }
+    assert_eq!(chain.orphans.len(), 10_000);
+    assert!(chain.take_evicted_orphans().is_empty());
+
+    chain.insert_block(voter_block(50_000, 1, unknown_parent(20_000), vec![]));
+    assert_eq!(chain.orphans.len(), 10_000);
+    assert!(chain.orphans.contains_key(&root_hash), "a depended-on orphan must outlive its leaf");
+    assert!(!chain.orphans.contains_key(&child_hash), "oldest leaf is the victim");
+    assert_eq!(chain.take_evicted_orphans(), vec![child_hash]);
+    assert!(
+        chain.orphan_waiters.get(&root_hash).is_none(),
+        "evicting an orphan must unregister it from the waiter index"
+    );
+}
