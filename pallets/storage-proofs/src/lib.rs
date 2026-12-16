@@ -176,6 +176,8 @@ pub mod pallet {
         TooEarly,
         /// Report past the retained report window.
         ReportWindowClosed,
+        /// The reporter is the provider being reported.
+        SelfReport,
         /// The epoch is not after the assignment's activation epoch.
         BeforeActivation,
         /// The shard-epoch was actually proven — nothing to report.
@@ -249,6 +251,8 @@ pub mod pallet {
             );
 
             ProofRecord::<T>::insert((deal_id, shard_idx), epoch, ());
+            // Lets storage-deals vest a repair bounty to a repair provider.
+            T::Deals::on_proof_accepted(deal_id, shard_idx);
             Self::deposit_event(Event::ProofAccepted { deal_id, shard_idx, epoch });
             Ok(())
         }
@@ -267,7 +271,8 @@ pub mod pallet {
         ///   epoch `epoch + 1`, and a miss can only be reported inside the window;
         /// - the shard was selected for `epoch` (`NotSelected`), no proof was
         ///   recorded (`WasProven`), and it was not already reported
-        ///   (`AlreadyReported`: each miss is slashed at most once).
+        ///   (`AlreadyReported`: each miss is slashed at most once);
+        /// - the reporter is not the provider itself (`SelfReport`).
         ///
         /// Failed calls are no-ops, so polling every `(deal, shard, epoch)` is safe
         /// and idempotent. `Pallet::is_reportable` evaluates the same checks as a
@@ -283,6 +288,8 @@ pub mod pallet {
         ) -> DispatchResult {
             let reporter = ensure_signed(origin)?;
             let ctx = Self::check_reportable(deal_id, shard_idx, epoch)?;
+            // A provider reporting itself would just launder the reporter cut.
+            ensure!(reporter != ctx.provider, Error::<T>::SelfReport);
             let current = Self::epoch_now();
 
             MissRecord::<T>::insert((deal_id, shard_idx), epoch, ());

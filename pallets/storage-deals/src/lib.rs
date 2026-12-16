@@ -82,6 +82,10 @@ pub mod pallet {
         /// slot squatting cost money.
         #[pallet::constant]
         type AcceptBond: Get<BalanceOf<Self>>;
+        /// A repair provider earns the deal's repair pot over this many accepted
+        /// proofs (`pot / M` per proof), not all at once on activation.
+        #[pallet::constant]
+        type RepairBountyProofs: Get<u32>;
     }
 
     #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Clone, PartialEq, Eq, Debug)]
@@ -120,6 +124,13 @@ pub mod pallet {
         /// Epoch the deal went `Lost` (survivors `< k`); `0` = not lost. Vesting to
         /// survivors stops at `lost_epoch - 1` (no challenges are possible anymore).
         pub lost_epoch: EpochIndex,
+    }
+
+    /// A repair bounty being vested to the repair provider of one shard slot.
+    #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Clone, PartialEq, Eq, Debug)]
+    pub struct BountyVest<Balance> {
+        pub remaining: Balance,
+        pub proofs_left: u32,
     }
 
     #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Clone, PartialEq, Eq, Debug)]
@@ -163,8 +174,21 @@ pub mod pallet {
         OptionQuery,
     >;
 
+    /// Repair bounty being vested to a shard's repair provider (S-5).
+    #[pallet::storage]
+    pub type RepairBounties<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        DealId,
+        Twox64Concat,
+        ShardIndex,
+        BountyVest<BalanceOf<T>>,
+        OptionQuery,
+    >;
+
     /// Providers barred from (re-)accepting a slot of this deal: set when one of
-    /// their assignments expired un-activated. Cleared when the deal ends.
+    /// their assignments expired un-activated or was faulted. Cleared when the
+    /// deal ends.
     #[pallet::storage]
     pub type BarredProviders<T: Config> = StorageDoubleMap<
         _,
@@ -409,14 +433,19 @@ pub mod pallet {
                     deal.faulted_count = deal.faulted_count.saturating_sub(1);
                     deal.activated_count = deal.activated_count.saturating_add(1);
                     ShardAssignments::<T>::insert(deal_id, shard_idx, a);
+                    // The repair pot vests to the repair provider over
+                    // `RepairBountyProofs` accepted proofs (see `on_proof_accepted`),
+                    // so activating alone cannot win back a fault slash.
                     let bounty = deal.repair_pot;
                     if !bounty.is_zero() {
                         deal.repair_pot = Zero::zero();
-                        let _ = T::Currency::transfer(
-                            &Self::account_id(),
-                            &who,
-                            bounty,
-                            ExistenceRequirement::AllowDeath,
+                        RepairBounties::<T>::insert(
+                            deal_id,
+                            shard_idx,
+                            BountyVest {
+                                remaining: bounty,
+                                proofs_left: T::RepairBountyProofs::get().max(1),
+                            },
                         );
                     }
                     if deal.faulted_count == 0 && deal.state == DealState::Degraded {
@@ -598,6 +627,7 @@ pub mod pallet {
             let cancel_fee_epochs: BalanceOf<T> = T::CancelFeeEpochs::get().into();
             let cancel_fee = price.saturating_mul(cancel_fee_epochs);
 
+            Self::refund_bounties(deal_id, &mut deal);
             let assignments: Vec<(ShardIndex, Assignment<T::AccountId>)> =
                 ShardAssignments::<T>::drain_prefix(deal_id).collect();
             for (_idx, a) in assignments {
@@ -659,6 +689,7 @@ pub mod pallet {
             );
             let per = Self::per_shard_escrow(&deal.params)?;
             let n = deal.params.n as u16;
+            Self::refund_bounties(deal_id, &mut deal);
             Self::release_assignments(deal_id, per, &deal.client, false);
             T::Currency::unreserve(&deal.client, deal.escrow_remaining);
             deal.escrow_remaining = Zero::zero();
@@ -721,6 +752,24 @@ pub mod pallet {
                 );
             } else {
                 T::Currency::unreserve(&a.provider, bond);
+            }
+        }
+
+        /// Return the undistributed repair pot and any in-flight repair bounties to
+        /// the client (the money came from slashed providers, custodied here).
+        fn refund_bounties(deal_id: DealId, deal: &mut Deal<T::AccountId, BalanceOf<T>>) {
+            let mut total = deal.repair_pot;
+            deal.repair_pot = Zero::zero();
+            for (_shard, vest) in RepairBounties::<T>::drain_prefix(deal_id) {
+                total = total.saturating_add(vest.remaining);
+            }
+            if !total.is_zero() {
+                let _ = T::Currency::transfer(
+                    &Self::account_id(),
+                    &deal.client,
+                    total,
+                    ExistenceRequirement::AllowDeath,
+                );
             }
         }
 
@@ -799,6 +848,10 @@ pub mod pallet {
             let transition = Deals::<T>::mutate(deal_id, |maybe| -> Option<Event<T>> {
                 let deal = maybe.as_mut()?;
                 let was = deal.state.clone();
+                // A repair provider faulting mid-vest hands the unpaid rest back.
+                if let Some(vest) = RepairBounties::<T>::take(deal_id, shard) {
+                    deal.repair_pot = deal.repair_pot.saturating_add(vest.remaining);
+                }
                 deal.faulted_count = deal.faulted_count.saturating_add(1);
                 deal.activated_count = deal.activated_count.saturating_sub(1);
                 deal.repair_pot = deal.repair_pot.saturating_add(repair_bounty);
@@ -823,6 +876,9 @@ pub mod pallet {
                 }
             });
             DealProviders::<T>::remove(deal_id, provider);
+            // A faulted provider may not re-accept a slot of this deal (it could
+            // otherwise win back its slash through the repair pot).
+            BarredProviders::<T>::insert(deal_id, provider, ());
             T::Providers::note_assignment_ended(provider, per);
             T::Providers::note_fault(provider);
             Self::deposit_event(Event::ShardFaulted {
@@ -832,6 +888,40 @@ pub mod pallet {
             });
             if let Some(ev) = transition {
                 Self::deposit_event(ev);
+            }
+        }
+
+        fn on_proof_accepted(deal_id: DealId, shard: ShardIndex) {
+            let Some(vest) = RepairBounties::<T>::get(deal_id, shard) else { return };
+            let Some(a) = ShardAssignments::<T>::get(deal_id, shard) else { return };
+            let tranche = if vest.proofs_left <= 1 {
+                vest.remaining
+            } else {
+                vest.remaining / vest.proofs_left.into()
+            };
+            let paid = if tranche.is_zero() {
+                Zero::zero()
+            } else {
+                match T::Currency::transfer(
+                    &Self::account_id(),
+                    &a.provider,
+                    tranche,
+                    ExistenceRequirement::AllowDeath,
+                ) {
+                    Ok(()) => tranche,
+                    Err(_) => return, // retry with the next proof
+                }
+            };
+            let left = vest.proofs_left.saturating_sub(1);
+            let remaining = vest.remaining.saturating_sub(paid);
+            if left == 0 || remaining.is_zero() {
+                RepairBounties::<T>::remove(deal_id, shard);
+            } else {
+                RepairBounties::<T>::insert(
+                    deal_id,
+                    shard,
+                    BountyVest { remaining, proofs_left: left },
+                );
             }
         }
     }

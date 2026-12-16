@@ -82,6 +82,7 @@ fn submit_proof_accepts_valid() {
             proof_for(&b)
         ));
         assert!(crate::ProofRecord::<Test>::contains_key((DEAL, SHARD), 1));
+        assert_eq!(proof_hooks(), vec![(DEAL, SHARD)]);
         System::assert_has_event(
             Event::ProofAccepted { deal_id: DEAL, shard_idx: SHARD, epoch: 1 }.into(),
         );
@@ -191,6 +192,20 @@ fn report_missed_slashes_proportionally() {
         System::assert_has_event(
             Event::MissReported { deal_id: DEAL, shard_idx: SHARD, epoch: e }.into(),
         );
+    });
+}
+
+#[test]
+fn report_missed_rejects_self_report() {
+    new_test_ext().execute_with(|| {
+        set_ctx(ctx(1_000_000));
+        crate::Beacons::<Test>::insert(2u32, beacon(2));
+        go_to_epoch(4);
+        assert_noop!(
+            StorageProofs::report_missed(RuntimeOrigin::signed(PROVIDER), DEAL, SHARD, 2),
+            Error::<Test>::SelfReport
+        );
+        assert!(slashes().is_empty());
     });
 }
 

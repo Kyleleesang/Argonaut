@@ -238,6 +238,8 @@ parameter_types! {
         pallet_storage_deals::parameters::ACTIVATION_TIMEOUT_EPOCHS;
     pub const CloseGraceEpochs: u32 = pallet_storage_deals::parameters::CLOSE_GRACE_EPOCHS;
     pub const CancelFeeEpochs: u32 = pallet_storage_deals::parameters::CANCEL_FEE_EPOCHS;
+    pub const StorageRepairBountyProofs: u32 =
+        pallet_storage_deals::parameters::REPAIR_BOUNTY_PROOFS;
     pub const StorageAcceptBond: Balance =
         pallet_storage_deals::parameters::ACCEPT_BOND_ED_MULTIPLE * EXISTENTIAL_DEPOSIT;
     pub const StorageEpochDuration: BlockNumber =
@@ -284,6 +286,7 @@ impl pallet_storage_deals::Config for Runtime {
     type CloseGraceEpochs = CloseGraceEpochs;
     type CancelFeeEpochs = CancelFeeEpochs;
     type AcceptBond = StorageAcceptBond;
+    type RepairBountyProofs = StorageRepairBountyProofs;
 }
 
 impl pallet_storage_proofs::Config for Runtime {

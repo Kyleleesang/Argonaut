@@ -41,6 +41,7 @@ thread_local! {
     static CTX: RefCell<Option<ProofContext<u64, u128>>> = RefCell::new(None);
     static SLASHES: RefCell<Vec<(u64, u128, u64)>> = RefCell::new(Vec::new());
     static FAULTS: RefCell<Vec<(DealId, ShardIndex, u64, u128)>> = RefCell::new(Vec::new());
+    static PROOF_HOOKS: RefCell<Vec<(DealId, ShardIndex)>> = RefCell::new(Vec::new());
 }
 
 pub const DEALS_ACCOUNT: u64 = 999;
@@ -50,6 +51,9 @@ pub fn set_ctx(ctx: ProofContext<u64, u128>) {
 }
 pub fn slashes() -> Vec<(u64, u128, u64)> {
     SLASHES.with(|s| s.borrow().clone())
+}
+pub fn proof_hooks() -> Vec<(DealId, ShardIndex)> {
+    PROOF_HOOKS.with(|p| p.borrow().clone())
 }
 pub fn faults() -> Vec<(DealId, ShardIndex, u64, u128)> {
     FAULTS.with(|f| f.borrow().clone())
@@ -69,6 +73,9 @@ impl DealFaultHandler<u64, u128> for MockDeals {
         FAULTS.with(|f| f.borrow_mut().push((deal, shard, *provider, bounty)));
         // Emulate the real pallet: once faulted the shard is no longer Activated.
         CTX.with(|c| *c.borrow_mut() = None);
+    }
+    fn on_proof_accepted(deal: DealId, shard: ShardIndex) {
+        PROOF_HOOKS.with(|p| p.borrow_mut().push((deal, shard)));
     }
 }
 

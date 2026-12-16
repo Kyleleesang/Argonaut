@@ -74,6 +74,7 @@ parameter_types! {
     pub const CloseGrace: EpochIndex = 8;
     pub const CancelFee: EpochIndex = 2;
     pub const AcceptBondAmt: u128 = 50;
+    pub const RepairProofs: u32 = 4;
 }
 
 impl pallet_storage_deals::Config for Test {
@@ -88,6 +89,7 @@ impl pallet_storage_deals::Config for Test {
     type CloseGraceEpochs = CloseGrace;
     type CancelFeeEpochs = CancelFee;
     type AcceptBond = AcceptBondAmt;
+    type RepairBountyProofs = RepairProofs;
 }
 
 /// Jump to the first block of epoch `e`.

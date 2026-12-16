@@ -296,8 +296,65 @@ fn fault_then_repair_returns_active() {
         let deal = StorageDeals::deals(0).unwrap();
         assert_eq!(deal.state, DealState::Active);
         assert_eq!(deal.faulted_count, 0);
+        // Activation alone pays nothing: the pot is now vesting over M = 4 proofs.
         assert_eq!(deal.repair_pot, 0);
-        assert_eq!(Balances::free_balance(4), before + bounty); // collected the bounty
+        assert_eq!(Balances::free_balance(4), before);
+        for i in 1..=4u128 {
+            <StorageDeals as DealFaultHandler<u64, u128>>::on_proof_accepted(0, 0);
+            assert_eq!(Balances::free_balance(4), before + 125 * i);
+        }
+        assert!(crate::RepairBounties::<Test>::get(0, 0).is_none());
+        // Further proofs pay nothing.
+        <StorageDeals as DealFaultHandler<u64, u128>>::on_proof_accepted(0, 0);
+        assert_eq!(Balances::free_balance(4), before + bounty);
+    });
+}
+
+#[test]
+fn faulted_provider_is_barred_from_reaccepting() {
+    new_test_ext().execute_with(|| {
+        Balances::make_free_balance_be(&CLIENT, 100_000);
+        for p in 1..=3u64 {
+            register_provider(p, 2_000);
+        }
+        assert_ok!(StorageDeals::create_deal(RuntimeOrigin::signed(CLIENT), make_params(2, 3, 100, 5)));
+        for (p, idx) in [(1u64, 0u16), (2, 1), (3, 2)] {
+            assert_ok!(StorageDeals::accept_shard(RuntimeOrigin::signed(p), 0, idx));
+        }
+        go_to_epoch(1);
+        activate(1, 0, 0, 0);
+        activate(2, 0, 1, 0);
+        activate(3, 0, 2, 0);
+        <StorageDeals as DealFaultHandler<u64, u128>>::on_shard_faulted(0, 0, &1, 0);
+        assert_noop!(
+            StorageDeals::accept_shard(RuntimeOrigin::signed(1), 0, 0),
+            Error::<Test>::ProviderBarred
+        );
+    });
+}
+
+#[test]
+fn repair_pot_returns_to_client_on_close() {
+    new_test_ext().execute_with(|| {
+        Balances::make_free_balance_be(&CLIENT, 100_000);
+        for p in 1..=3u64 {
+            register_provider(p, 2_000);
+        }
+        assert_ok!(StorageDeals::create_deal(RuntimeOrigin::signed(CLIENT), make_params(2, 3, 100, 5)));
+        for (p, idx) in [(1u64, 0u16), (2, 1), (3, 2)] {
+            assert_ok!(StorageDeals::accept_shard(RuntimeOrigin::signed(p), 0, idx));
+        }
+        go_to_epoch(1);
+        activate(1, 0, 0, 0);
+        activate(2, 0, 1, 0);
+        activate(3, 0, 2, 0);
+        Balances::make_free_balance_be(&StorageDeals::account_id(), 501);
+        <StorageDeals as DealFaultHandler<u64, u128>>::on_shard_faulted(0, 0, &1, 500);
+        go_to_epoch(15);
+        let before = Balances::free_balance(CLIENT);
+        assert_ok!(StorageDeals::close_deal(RuntimeOrigin::signed(CLIENT), 0));
+        // 500 unrepaired pot + the unspent escrow come back.
+        assert_eq!(Balances::free_balance(CLIENT), before + 1_500 + 500);
     });
 }
 

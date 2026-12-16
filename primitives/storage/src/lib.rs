@@ -313,6 +313,9 @@ pub mod interfaces {
             provider: &AccountId,
             repair_bounty: Balance,
         );
+        /// A valid proof was just accepted for `(deal, shard)`: lets the deals
+        /// pallet vest the repair bounty to a repair provider proof by proof.
+        fn on_proof_accepted(deal: DealId, shard: ShardIndex);
     }
 }
 

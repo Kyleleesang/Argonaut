@@ -12,5 +12,7 @@ pub const CLOSE_GRACE_EPOCHS: EpochIndex = 8;
 /// Bond reserved when a provider accepts a slot (returned on activation,
 /// forfeited to the client on expiry/abandon), in ED multiples.
 pub const ACCEPT_BOND_ED_MULTIPLE: u128 = 2;
+/// A repair provider earns the repair pot over this many accepted proofs.
+pub const REPAIR_BOUNTY_PROOFS: u32 = 4;
 /// Early-termination fee, in epochs of price, per still-Activated shard.
 pub const CANCEL_FEE_EPOCHS: EpochIndex = 2;
