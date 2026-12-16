@@ -6,5 +6,6 @@ pub mod cli;
 pub mod command;
 pub mod falcon_sign;
 pub mod keygen;
+pub mod passphrase;
 pub mod rpc;
 pub mod service;
