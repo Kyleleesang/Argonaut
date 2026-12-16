@@ -1162,29 +1162,32 @@ impl PrismChain {
 
 /// Delete `proposer_hash`'s body and every body reachable through its
 /// `tx_refs`/`prop_refs` (mirrors `PrismLedger::build_ledger_delta_for_leader`'s
-/// DFS -- see `PrismChain::prune`'s doc comment). `visited` both prevents
+/// DFS -- see `PrismChain::prune`'s doc comment). N-5: iterative (explicit
+/// stack) so a deep `prop_refs` chain cannot overflow the call stack; the
+/// set of bodies deleted is unchanged. `visited` both prevents
 /// re-walking a proposer reachable via multiple paths (the proposer DAG can
 /// have diamonds) and lets repeated `prune` calls skip already-pruned
 /// subtrees cheaply: `db.get_block` returns `None` for an already-pruned
 /// hash, which this treats as "nothing left to do here," not an error.
 fn prune_proposer_subtree_bodies(db: &PrismDb, proposer_hash: &H256, visited: &mut HashSet<H256>) {
-    if !visited.insert(*proposer_hash) {
-        return;
-    }
-    let Ok(Some(block)) = db.get_block(proposer_hash) else {
-        return;
-    };
-    if let BlockContent::Proposer { tx_refs, prop_refs } = &block.content {
-        for r in tx_refs {
-            let _ = db.delete_block_body(r);
-            let _ = db.set_block_status(r, BlockStatus::Pruned);
+    let mut stack: Vec<H256> = vec![*proposer_hash];
+    while let Some(current) = stack.pop() {
+        if !visited.insert(current) {
+            continue;
         }
-        for r in prop_refs {
-            prune_proposer_subtree_bodies(db, r, visited);
+        let Ok(Some(block)) = db.get_block(&current) else {
+            continue;
+        };
+        if let BlockContent::Proposer { tx_refs, prop_refs } = &block.content {
+            for r in tx_refs {
+                let _ = db.delete_block_body(r);
+                let _ = db.set_block_status(r, BlockStatus::Pruned);
+            }
+            stack.extend(prop_refs.iter().copied());
         }
+        let _ = db.delete_block_body(&current);
+        let _ = db.set_block_status(&current, BlockStatus::Pruned);
     }
-    let _ = db.delete_block_body(proposer_hash);
-    let _ = db.set_block_status(proposer_hash, BlockStatus::Pruned);
 }
 
 #[cfg(test)]
