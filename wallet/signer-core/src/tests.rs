@@ -227,3 +227,25 @@ fn golden_vectors_pin_fn_dsa_behavior() {
         ]
     );
 }
+
+#[test]
+fn dev_keypair_is_deterministic_and_case_insensitive() {
+    let a = dev_keypair("Alice");
+    let b = dev_keypair("alice");
+    let bob = dev_keypair("Bob");
+    assert_eq!(a.verifying_key, b.verifying_key);
+    assert_eq!(a.signing_key, b.signing_key);
+    assert_ne!(a.verifying_key, bob.verifying_key);
+    assert_eq!(a.verifying_key.len(), FALCON512_PK_LEN);
+}
+
+/// Dev keys must produce signatures the runtime accepts.
+#[test]
+fn dev_keypair_signs_for_runtime() {
+    let kp = dev_keypair("Alice");
+    let payload = b"dev payload";
+    let envelope =
+        sign_bootstrap(&kp.signing_key, &kp.verifying_key, payload, &mut rng(30)).unwrap();
+    let decoded = ArgonautSignature::decode(&mut &envelope[..]).unwrap();
+    assert!(decoded.verify(&payload[..], &AccountId32::from(account_id(&kp.verifying_key))));
+}

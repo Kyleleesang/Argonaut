@@ -40,6 +40,25 @@ pub fn generate_keypair(rng: &mut (impl RngCore + CryptoRng)) -> Keypair {
     Keypair { signing_key, verifying_key }
 }
 
+/// Domain separator for [`dev_seed`].
+pub const DEV_SEED_CONTEXT: &str = "argonaut-dev-falcon-seed-v1";
+
+/// 32-byte RNG seed for the well-known dev Falcon key called `name`
+/// (ASCII-case-insensitive: `Alice`, `alice`, `Alice//stash`, ...).
+pub fn dev_seed(name: &str) -> [u8; 32] {
+    blake3::derive_key(DEV_SEED_CONTEXT, name.to_ascii_lowercase().as_bytes())
+}
+
+/// Deterministic, **publicly reproducible** Falcon-512 keypair for devnet
+/// accounts (genesis endowments, sudo). Anyone can derive these secrets: never
+/// use them for value. The chain spec and the CLI tools (`falcon-key generate
+/// --dev-seed <name>`) both go through this one function.
+pub fn dev_keypair(name: &str) -> Keypair {
+    use rand_core::SeedableRng;
+    let mut rng = rand_chacha::ChaCha20Rng::from_seed(dev_seed(name));
+    generate_keypair(&mut rng)
+}
+
 /// `blake3(public_key)` — the chain's `AccountId32` bytes for this key
 /// (`ArgonautSigner::into_account`).
 pub fn account_id(verifying_key: &[u8]) -> [u8; 32] {
