@@ -202,8 +202,15 @@ async fn wait_for_shard_accepted(
         Hasher::Twox64Concat,
         &shard_idx,
     );
+    let deal_key = map_key("StorageDeals", "Deals", Hasher::Blake2_128Concat, &deal_id);
     let start = Instant::now();
     let account = loop {
+        // The deal was mined before we got here, so a missing entry now means it
+        // finished: the pallet deletes a deal on cancel/abandon/terminate/close.
+        anyhow::ensure!(
+            client.read_storage::<Deal<AccountId, Balance>>(&deal_key).await?.is_some(),
+            "deal {deal_id} no longer exists (cancelled, abandoned, terminated or closed)"
+        );
         if let Some(a) = client.read_storage::<Assignment<AccountId>>(&assignment_key).await? {
             if matches!(a.state, ShardState::Accepted | ShardState::Activated) {
                 break a.provider;

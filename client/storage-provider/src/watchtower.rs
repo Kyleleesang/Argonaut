@@ -4,25 +4,28 @@
 //! inside the report window decides -- from finalized chain state only --
 //! whether a miss is provable, then reports it.
 //!
-//! The pallet's `report_missed` preconditions (pallets/storage-proofs, D.6.4),
-//! mirrored by [`is_reportable`] so we never pay fees for a report that will
-//! fail at dispatch:
-//!   - the shard is `Activated` (`proof_context` exists) and `epoch <= end_epoch`
+//! The pallet's `report_missed` preconditions (pallets/storage-proofs
+//! `check_reportable` + the extrinsic), mirrored by [`is_reportable`] so we
+//! never pay fees for a report that will fail at dispatch:
+//!   - the deal is `Active`/`Degraded` and the shard `Activated`
+//!     (`proof_context` exists; a deleted deal reads as `None`)
+//!   - `epoch > activated_epoch`                    (else `BeforeActivation`)
+//!   - `epoch <= end_epoch`                         (else `AfterEnd`)
 //!   - `current >= epoch + 2`                       (else `TooEarly`)
-//!   - `epoch >= current - ReportWindowEpochs`      (else `ReportWindowClosed`)
+//!   - `epoch >= current - min(ReportWindowEpochs, EPOCH_BITS_SPAN - 1)`
+//!                                                  (else `ReportWindowClosed`)
 //!   - `Beacons[epoch]` exists                      (else `BeaconUnavailable`)
 //!   - the shard-epoch was selected                 (else `NotSelected`)
-//!   - no `ProofRecord` and no `MissRecord` for it  (`WasProven`/`AlreadyReported`)
-//!
-//! TODO(S-2 pallet change): the miss/slash logic and its window are being
-//! reworked by another change; revisit [`is_reportable`] and the
-//! `report_missed` call signature once it lands.
+//!   - not in the `(deal, shard)` `ProofRecord` / `MissRecord` ring bitmaps
+//!                                                  (`WasProven`/`AlreadyReported`)
+//!   - the reporter is not the shard's provider     (else `SelfReport`)
 
 use crate::chain::ChainHandle;
 use crate::retry::ProofKey;
 use argonaut_chain_client::extrinsic::SignMode;
 use argonaut_primitives_storage::{is_selected, DealId, EpochIndex, ShardIndex};
 use argonaut_runtime::AccountId;
+use pallet_storage_proofs::EPOCH_BITS_SPAN;
 use rand_core::OsRng;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -49,16 +52,26 @@ pub struct MissFacts {
     pub current: EpochIndex,
     pub epoch: EpochIndex,
     pub end_epoch: EpochIndex,
+    pub activated_epoch: EpochIndex,
     pub report_window_epochs: EpochIndex,
     pub selected: bool,
     pub proven: bool,
     pub reported: bool,
+    /// The reporter is the shard's own provider (pallet: `SelfReport`).
+    pub self_report: bool,
+}
+
+/// The pallet clamps the report window to what the ring bitmaps remember.
+pub fn effective_window(report_window_epochs: EpochIndex) -> EpochIndex {
+    report_window_epochs.min(EPOCH_BITS_SPAN - 1)
 }
 
 pub fn is_reportable(f: &MissFacts) -> bool {
-    f.epoch <= f.end_epoch
+    !f.self_report
+        && f.epoch > f.activated_epoch
+        && f.epoch <= f.end_epoch
         && f.current >= f.epoch.saturating_add(2)
-        && f.epoch >= f.current.saturating_sub(f.report_window_epochs)
+        && f.epoch >= f.current.saturating_sub(effective_window(f.report_window_epochs))
         && f.selected
         && !f.proven
         && !f.reported
@@ -67,7 +80,7 @@ pub fn is_reportable(f: &MissFacts) -> bool {
 /// Epochs that can currently be reported: `[current - window, current - 2]`.
 pub fn reportable_epochs(current: EpochIndex, window: EpochIndex) -> std::ops::RangeInclusive<EpochIndex> {
     let hi = current.saturating_sub(2);
-    let lo = current.saturating_sub(window);
+    let lo = current.saturating_sub(effective_window(window));
     if current < 2 {
         // Empty range.
         return 1..=0;
@@ -137,7 +150,17 @@ impl Watchtower {
             if a.state != pallet_storage_deals::ShardState::Activated || a.provider == self.reporter_account {
                 continue;
             }
+            // `None`: the deal was cancelled/terminated/closed (deleted) -- nothing to report.
             let Some(deal) = self.chain.deal(deal_id).await? else { continue };
+            if !matches!(
+                deal.state,
+                pallet_storage_deals::DealState::Active | pallet_storage_deals::DealState::Degraded
+            ) {
+                continue;
+            }
+            // One read each per shard; the bitmaps cover every epoch in the window.
+            let proofs = self.chain.proof_bits(deal_id, shard_idx).await?;
+            let misses = self.chain.miss_bits(deal_id, shard_idx).await?;
             for epoch in epochs.clone() {
                 let key = ProofKey { deal_id, shard_idx, epoch };
                 if sent.get(&key).is_some_and(|t| now < t.saturating_add(self.resubmit_after)) {
@@ -152,10 +175,12 @@ impl Watchtower {
                     current,
                     epoch,
                     end_epoch: deal.end_epoch,
+                    activated_epoch: a.activated_epoch,
                     report_window_epochs: self.report_window_epochs,
                     selected,
-                    proven: self.chain.proof_recorded(deal_id, shard_idx, epoch).await?,
-                    reported: self.chain.miss_recorded(deal_id, shard_idx, epoch).await?,
+                    proven: proofs.contains(epoch),
+                    reported: misses.contains(epoch),
+                    self_report: a.provider == self.reporter_account,
                 };
                 if !is_reportable(&facts) {
                     continue;
@@ -203,10 +228,12 @@ mod tests {
             current: 10,
             epoch: 7,
             end_epoch: 100,
+            activated_epoch: 2,
             report_window_epochs: 4,
             selected: true,
             proven: false,
             reported: false,
+            self_report: false,
         }
     }
 
@@ -234,6 +261,34 @@ mod tests {
         assert!(!is_reportable(&MissFacts { reported: true, ..facts() }));
         assert!(!is_reportable(&MissFacts { selected: false, ..facts() }));
         assert!(!is_reportable(&MissFacts { end_epoch: 6, ..facts() }));
+    }
+
+    #[test]
+    fn epoch_must_be_after_activation_and_not_a_self_report() {
+        assert!(!is_reportable(&MissFacts { epoch: 7, activated_epoch: 7, ..facts() }));
+        assert!(is_reportable(&MissFacts { epoch: 7, activated_epoch: 6, ..facts() }));
+        assert!(!is_reportable(&MissFacts { self_report: true, ..facts() }));
+    }
+
+    #[test]
+    fn report_window_is_clamped_to_the_bitmap_span() {
+        // A configured window of 1000 behaves as 63: epoch 100 - 63 = 37 is the oldest.
+        let f = MissFacts { current: 100, report_window_epochs: 1000, activated_epoch: 0, ..facts() };
+        assert!(is_reportable(&MissFacts { epoch: 37, ..f }));
+        assert!(!is_reportable(&MissFacts { epoch: 36, ..f }));
+        assert_eq!(*reportable_epochs(100, 1000).start(), 37);
+    }
+
+    #[test]
+    fn bitmap_membership_matches_the_pallet_ring_semantics() {
+        use pallet_storage_proofs::EpochBits;
+        let mut b = EpochBits::default();
+        b.insert(10);
+        b.insert(12);
+        assert!(b.contains(10) && b.contains(12) && !b.contains(11));
+        assert!(!b.contains(13)); // newer than head
+        b.insert(10 + 64); // pushes 10 out of the 64-epoch span
+        assert!(!b.contains(10));
     }
 
     #[test]

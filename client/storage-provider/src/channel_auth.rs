@@ -1,8 +1,9 @@
 //! S-6: chain-backed authority for payment channels. The retrieval handler
 //! used to trust any `channel_id` and any `sig`. Now every request is checked
 //! against the channel's real on-chain state: it exists, it pays *this*
-//! provider, it hasn't expired, the voucher fits the deposit, and the voucher
-//! signature verifies under the payer's registered Falcon key.
+//! provider, it hasn't expired or started closing, the deposit isn't already
+//! fully paid out, and the voucher signature verifies under the payer's
+//! registered Falcon key.
 //!
 //! The decision logic ([`check_voucher`]) is pure so it is unit-testable; the
 //! chain access sits behind [`ChannelAuthority`] with a short-lived cache so a
@@ -24,6 +25,8 @@ pub struct ChannelView {
     pub deposit: u128,
     pub claimed: u128,
     pub expiry: u64,
+    /// `Some` once the payer called `initiate_close`.
+    pub close_at: Option<u64>,
     /// Finalized head when the view was fetched.
     pub head_block: u64,
     /// Falcon public key of `from` (registry), if registered.
@@ -43,7 +46,10 @@ pub enum VoucherVerdict {
     UnknownChannel,
     NotPayee,
     Expired,
-    ExceedsDeposit,
+    /// The payer called `initiate_close`; the refund is coming.
+    Closing,
+    /// `claimed >= deposit`: `settle` would pay nothing more, so serving is unpaid.
+    DepositExhausted,
     NoPayerKey,
     BadSignature,
 }
@@ -57,11 +63,11 @@ pub fn falcon_verify_voucher(pk: &[u8], voucher: &Voucher, sig: &FalconSignature
 /// Pure admission check for one voucher. `verify(pk, voucher)` checks the
 /// signature (injected so tests need no real keys).
 ///
-/// TODO(S-6 pallet change): `settle` currently rejects `cumulative > deposit`
-/// (`BadVoucher`); the pallet fix will pay `min(cumulative, deposit)`. Until
-/// then a voucher above the deposit could never be settled, so it is refused
-/// here. Likewise the pallet is gaining a settle grace period after `expiry`;
-/// until then the provider must treat `expiry` as a hard stop.
+/// `settle` pays `min(cumulative, deposit) - claimed`, so a voucher above the
+/// deposit is acceptable (it simply pays the remaining deposit); only a fully
+/// claimed deposit makes serving unpaid. `settle` keeps working through the
+/// close grace period, but new retrieval is still refused from `expiry` on
+/// (the payer may `initiate_close` any time after it) and once closing began.
 pub fn check_voucher(
     view: Option<&ChannelView>,
     me: &AccountId,
@@ -75,8 +81,11 @@ pub fn check_voucher(
     if view.head_block >= view.expiry {
         return VoucherVerdict::Expired;
     }
-    if voucher.cumulative > view.deposit {
-        return VoucherVerdict::ExceedsDeposit;
+    if view.close_at.is_some() {
+        return VoucherVerdict::Closing;
+    }
+    if view.claimed >= view.deposit {
+        return VoucherVerdict::DepositExhausted;
     }
     let Some(pk) = view.payer_key.as_deref() else { return VoucherVerdict::NoPayerKey };
     if !verify(pk, voucher) {
@@ -109,6 +118,7 @@ impl ChainChannelAuthority {
             deposit: ch.deposit,
             claimed: ch.claimed,
             expiry: ch.expiry as u64,
+            close_at: ch.close_at.map(|b| b as u64),
             head_block,
             payer_key,
         }))
@@ -158,6 +168,7 @@ mod tests {
             deposit: 1_000,
             claimed: 0,
             expiry: 500,
+            close_at: None,
             head_block: 100,
             payer_key: Some(vec![9; 4]),
         }
@@ -172,6 +183,8 @@ mod tests {
         assert_eq!(check_voucher(Some(&view()), &acct(2), &v(500), |_, _| true), VoucherVerdict::Valid);
         // Exactly the deposit is allowed.
         assert_eq!(check_voucher(Some(&view()), &acct(2), &v(1_000), |_, _| true), VoucherVerdict::Valid);
+        // Above the deposit is allowed too: `settle` pays min(cumulative, deposit).
+        assert_eq!(check_voucher(Some(&view()), &acct(2), &v(1_001), |_, _| true), VoucherVerdict::Valid);
     }
 
     #[test]
@@ -192,8 +205,19 @@ mod tests {
     }
 
     #[test]
-    fn voucher_above_deposit_is_refused() {
-        assert_eq!(check_voucher(Some(&view()), &acct(2), &v(1_001), |_, _| true), VoucherVerdict::ExceedsDeposit);
+    fn exhausted_deposit_is_refused() {
+        let mut w = view();
+        w.claimed = 1_000;
+        assert_eq!(check_voucher(Some(&w), &acct(2), &v(2_000), |_, _| true), VoucherVerdict::DepositExhausted);
+        w.claimed = 999;
+        assert_eq!(check_voucher(Some(&w), &acct(2), &v(2_000), |_, _| true), VoucherVerdict::Valid);
+    }
+
+    #[test]
+    fn closing_channel_is_refused() {
+        let mut w = view();
+        w.close_at = Some(300);
+        assert_eq!(check_voucher(Some(&w), &acct(2), &v(1), |_, _| true), VoucherVerdict::Closing);
     }
 
     #[test]

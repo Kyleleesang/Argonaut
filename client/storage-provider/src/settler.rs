@@ -4,10 +4,12 @@
 //! compares it with the channel's on-chain `claimed`, and submits `settle`
 //! when there is something to collect.
 //!
-//! TODO(S-6 pallet change): `settle` is being changed to pay
-//! `min(cumulative, deposit) - claimed` and `close` becomes two-phase with a
-//! grace period after `expiry`. Re-check [`should_settle`]'s deposit rule and
-//! add the close step once those land.
+//! `settle` pays `min(cumulative, deposit) - claimed`, works after `expiry` and
+//! through the close grace period (until the channel is removed), and advances
+//! `claimed` only by what was actually paid, so the same voucher is re-sent
+//! until `claimed` catches up. The payer closes via `initiate_close` +
+//! `finalize_close`; the payee never needs to `close` (it would only refund the
+//! payer early), so this loop has no close step.
 
 use crate::chain::ChainHandle;
 use crate::vouchers::VoucherStore;
@@ -41,7 +43,9 @@ pub fn should_settle(
     now: u64,
     resubmit_after: u64,
 ) -> bool {
-    if best_cumulative <= claimed || best_cumulative > deposit {
+    // The pallet pays min(cumulative, deposit) - claimed; skip when that is zero
+    // (`NothingToSettle` / `BadVoucher`) rather than pay a fee for a failing tx.
+    if best_cumulative <= claimed || best_cumulative.min(deposit) <= claimed {
         return false;
     }
     match last_submitted {
@@ -123,9 +127,15 @@ mod tests {
     }
 
     #[test]
-    fn voucher_above_deposit_is_not_settleable_today() {
-        assert!(!should_settle(1_001, 0, 1_000, None, 0, 60));
+    fn voucher_above_deposit_settles_the_remaining_deposit() {
+        assert!(should_settle(1_001, 0, 1_000, None, 0, 60));
+        assert!(should_settle(5_000, 900, 1_000, None, 0, 60));
         assert!(should_settle(1_000, 0, 1_000, None, 0, 60));
+    }
+
+    #[test]
+    fn nothing_to_settle_once_the_deposit_is_fully_paid() {
+        assert!(!should_settle(5_000, 1_000, 1_000, None, 0, 60));
     }
 
     #[test]
