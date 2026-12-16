@@ -290,6 +290,9 @@ pub async fn run_prism_bridge(
     // start replaying confirmed levels from 1 again.
     let best_number: u64 = client.info().best_number.into();
     let mut ledger = PrismLedger::recover(prism_db, best_number);
+    // O-3: one-shot signal (for the live acceptance script) that pruning has
+    // actually had something to prune, not merely that the pass ran.
+    let mut prune_announced = false;
 
     loop {
         let woke_by_fallback_tick = tokio::select! {
@@ -335,6 +338,13 @@ pub async fn run_prism_bridge(
         if prune_enabled && woke_by_fallback_tick {
             let mut chain = prism_chain.lock().expect("PrismChain mutex poisoned");
             chain.prune(k_prune, ledger.confirmed_tip());
+            if !prune_announced && chain.voter_tips.iter().any(|(_, depth)| *depth > k_prune) {
+                prune_announced = true;
+                log::info!(
+                    target: "prism",
+                    "pruning active: a voter chain is deeper than k_prune={k_prune}; older history is being pruned"
+                );
+            }
         }
     }
 }

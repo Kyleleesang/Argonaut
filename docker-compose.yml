@@ -8,10 +8,12 @@
 #   one archive node so B-6 backfill has somewhere to fetch full history from
 #   (node/src/cli.rs's own --prism-prune doc comment says this explicitly).
 # node2 = pruning peer: mines, --prism-prune on, peered off node1.
-# node3 = fresh peer: does NOT mine, boots with an empty --base-path every
-#   `docker compose up` (see its volume, a fresh anonymous one each run) --
-#   exercises B-6 backfill against the archive on every startup, exactly the
-#   scenario the 2026-07-10 live run validated by hand.
+# node3 = fresh peer: does NOT mine, boots with an empty --base-path ONLY on a
+#   first `up` or after `docker compose down -v` (node3-data is a named
+#   volume and survives a plain `down`/`up`) -- exercises B-6 backfill
+#   against the archive whenever that volume is fresh, exactly the scenario
+#   the 2026-07-10 live run validated by hand. scripts/devnet-acceptance.sh
+#   automates the fresh-node check without Docker.
 #
 # Usage:
 #   docker compose build              # ~20-40 min first time (see Dockerfile)
@@ -59,7 +61,7 @@ services:
       NODE_NAME: pruning2
       VALIDATOR: "true"
       PRISM_PRUNE: "true"
-      PRISM_K_PRUNE: "3"
+      PRISM_K_PRUNE: "6"  # must be >= k_deep_confirmation (6); startup rejects less (D-5)
       NODE_KEY_FILE: /keys/node2.key
       PORT: "30333"
       RPC_PORT: "9944"
@@ -94,7 +96,7 @@ services:
     volumes:
       - ./docker/keys/node3.key:/keys/node3.key:ro
       - ./scripts/docker-entrypoint.sh:/scripts/docker-entrypoint.sh:ro
-      - node3-data:/data  # intentionally NOT persisted across `down -v`
+      - node3-data:/data  # named volume: persists across `up`/`down`; only `down -v` wipes it
     depends_on:
       - node1
       - node2
