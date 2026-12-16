@@ -72,7 +72,7 @@ impl FalconKeyGenerateCmd {
         std::fs::create_dir_all(&self.output_dir).map_err(|e| e.to_string())?;
         let path = self.output_dir.join(format!("{address}.falcon.json"));
         let json = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
-        std::fs::write(&path, json).map_err(|e| e.to_string())?;
+        write_owner_only(&path, json.as_bytes()).map_err(|e| e.to_string())?;
 
         println!("Generated Falcon-512 keypair");
         println!("  Address:  {address}");
@@ -90,4 +90,20 @@ impl FalconKeyInspectCmd {
         println!("Encrypted:  {}", file.encrypted);
         Ok(())
     }
+}
+
+/// Create the keystore file readable/writable by its owner only (0o600 on
+/// unix) from the first byte written (S-10).
+fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
 }

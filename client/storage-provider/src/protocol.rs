@@ -91,6 +91,16 @@ pub trait ShardAuthority: Send + Sync {
 
 // ── shard-push (client -> provider) ─────────────────────────────────────────
 
+/// Fixed-width prefix of a SCALE-encoded `ShardPushRequest`:
+/// `deal_id: u64` (8 bytes LE) then `shard_idx: u16` (2 bytes LE).
+const PUSH_HEADER_LEN: usize = 10;
+
+fn parse_push_header(h: &[u8; PUSH_HEADER_LEN]) -> (u64, u16) {
+    let mut d = [0u8; 8];
+    d.copy_from_slice(&h[..8]);
+    (u64::from_le_bytes(d), u16::from_le_bytes([h[8], h[9]]))
+}
+
 #[derive(Clone)]
 pub struct ShardPushHandler<S: BlobStore + 'static> {
     store: Arc<S>,
@@ -114,17 +124,34 @@ impl<S: BlobStore + 'static> ShardPushHandler<S> {
 impl<S: BlobStore + 'static> ProtocolHandler for ShardPushHandler<S> {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let (mut send, mut recv) = connection.accept_bi().await?;
-        // A shard can legitimately be up to `MAX_SHARDS`-worth of a large
-        // deal's `shard_size`; cap generously rather than hardcode
-        // MAX_PROOF_BYTES (that bound is for bao *proof* slices, not whole
-        // shard payloads).
+        // S-10: header-first. The SCALE encoding of `ShardPushRequest` starts
+        // with `deal_id: u64` and `shard_idx: u16` (fixed width), so read just
+        // those 10 bytes, run the authority check, and only then allocate and
+        // read the (up to 256 MiB) body. An unauthorised peer costs us 14 bytes.
         const MAX_PUSH_BYTES: usize = 256 * 1024 * 1024;
-        let msg = read_msg(&mut recv, MAX_PUSH_BYTES + 4096).await.map_err(accept_err)?;
-        let req = ShardPushRequest::decode(&mut &msg[..]).map_err(AcceptError::from_err)?;
+        let mut len_buf = [0u8; 4];
+        recv.read_exact(&mut len_buf).await.map_err(accept_err)?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len < PUSH_HEADER_LEN || len > MAX_PUSH_BYTES + 4096 {
+            return Err(accept_err(format!("shard-push message length {len} out of range")));
+        }
+        let mut header = [0u8; PUSH_HEADER_LEN];
+        recv.read_exact(&mut header).await.map_err(accept_err)?;
+        let (deal_id, shard_idx) = parse_push_header(&header);
 
-        let response = match self.authority.expected_root(req.deal_id, req.shard_idx).await {
-            None => ShardPushResponse::NotAssigned,
+        let response = match self.authority.expected_root(deal_id, shard_idx).await {
+            None => {
+                // Tell the sender to stop transmitting the body we will never
+                // read, so its write doesn't stall on flow control before it
+                // can see our response.
+                let _ = recv.stop(0u32.into());
+                ShardPushResponse::NotAssigned
+            }
             Some(expected) => {
+                let mut msg = vec![0u8; len];
+                msg[..PUSH_HEADER_LEN].copy_from_slice(&header);
+                recv.read_exact(&mut msg[PUSH_HEADER_LEN..]).await.map_err(accept_err)?;
+                let req = ShardPushRequest::decode(&mut &msg[..]).map_err(AcceptError::from_err)?;
                 let actual = *blake3::hash(&req.bytes).as_bytes();
                 if actual != expected {
                     ShardPushResponse::RootMismatch
@@ -254,5 +281,19 @@ impl<S: BlobStore + 'static> ProtocolHandler for RetrievalHandler<S> {
         send.finish().map_err(AcceptError::from_err)?;
         connection.closed().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_header_matches_the_scale_encoding_prefix() {
+        let req = ShardPushRequest { deal_id: 0x0102_0304_0506_0708, shard_idx: 0x0A0B, bytes: vec![1, 2, 3] };
+        let enc = req.encode();
+        let mut h = [0u8; PUSH_HEADER_LEN];
+        h.copy_from_slice(&enc[..PUSH_HEADER_LEN]);
+        assert_eq!(parse_push_header(&h), (0x0102_0304_0506_0708, 0x0A0B));
     }
 }

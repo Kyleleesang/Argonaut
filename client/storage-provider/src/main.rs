@@ -25,6 +25,7 @@ use argonaut_storage_provider::protocol::{
 };
 use argonaut_storage_provider::responder::{HeldAssignment, Responder};
 use argonaut_storage_provider::retry::RetryPolicy;
+use argonaut_storage_provider::secrets::{self, load_passphrase};
 use clap::{Parser, Subcommand};
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
@@ -57,8 +58,12 @@ enum Command {
     AcceptShard {
         #[arg(long)]
         keystore: PathBuf,
-        #[arg(long)]
+        /// DEPRECATED (visible in `ps`): use --passphrase-file or ARGONAUT_PASSPHRASE.
+        #[arg(long, hide = true)]
         passphrase: Option<String>,
+        /// File whose contents are the keystore passphrase.
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
         #[arg(long, default_value = "ws://127.0.0.1:9944")]
         rpc_url: String,
         #[arg(long)]
@@ -73,8 +78,13 @@ struct RunArgs {
     /// Path to a `.falcon.json` keystore file (see `argonaut-node falcon-key generate`).
     #[arg(long)]
     keystore: PathBuf,
-    #[arg(long)]
+    /// DEPRECATED (visible in `ps`): use --passphrase-file or ARGONAUT_PASSPHRASE.
+    #[arg(long, hide = true)]
     passphrase: Option<String>,
+    /// File whose contents are the keystore passphrase (else the
+    /// ARGONAUT_PASSPHRASE environment variable is consulted).
+    #[arg(long)]
+    passphrase_file: Option<PathBuf>,
     /// Node RPC WebSocket URL.
     #[arg(long, default_value = "ws://127.0.0.1:9944")]
     rpc_url: String,
@@ -142,11 +152,13 @@ fn load_or_generate_iroh_secret(data_dir: &std::path::Path) -> anyhow::Result<Se
     if let Ok(bytes) = std::fs::read(&path) {
         let arr: [u8; 32] =
             bytes.try_into().map_err(|_| anyhow::anyhow!("{} is not 32 bytes", path.display()))?;
+        // Tighten a key file created by an older version with default perms.
+        secrets::set_private(&path)?;
         return Ok(SecretKey::from_bytes(&arr));
     }
     let key = SecretKey::generate();
     std::fs::create_dir_all(data_dir)?;
-    std::fs::write(&path, key.to_bytes())?;
+    secrets::write_private(&path, &key.to_bytes())?;
     Ok(key)
 }
 
@@ -178,7 +190,8 @@ async fn main() -> anyhow::Result<()> {
     env_logger::init();
     match Cli::parse().cmd {
         Command::Run(args) => run(args).await,
-        Command::AcceptShard { keystore, passphrase, rpc_url, deal_id, shard_idx } => {
+        Command::AcceptShard { keystore, passphrase, passphrase_file, rpc_url, deal_id, shard_idx } => {
+            let passphrase = load_passphrase(passphrase_file.as_deref(), passphrase.as_deref())?;
             accept_shard_once(keystore, passphrase, rpc_url, deal_id, shard_idx).await
         }
     }
@@ -217,8 +230,9 @@ async fn accept_shard_once(
 async fn run(args: RunArgs) -> anyhow::Result<()> {
     let json = std::fs::read_to_string(&args.keystore)?;
     let keystore: FalconKeystoreFile = serde_json::from_str(&json)?;
+    let passphrase = load_passphrase(args.passphrase_file.as_deref(), args.passphrase.as_deref())?;
     let signing_key = keystore
-        .open(args.passphrase.as_deref())
+        .open(passphrase.as_deref())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let account = AccountId::from(argonaut_signer_core::account_id(&keystore.public_key));
 
