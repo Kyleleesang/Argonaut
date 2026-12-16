@@ -1,6 +1,7 @@
 //! Pallet: storage-provider registry (Implementation D, spec §D.4).
 //!
-//! Providers stake `ReservableCurrency` to advertise capacity. Stake backs the
+//! Providers stake (held under this pallet's own [`HoldReason::Stake`], via
+//! `fungible::MutateHold`) to advertise capacity. Stake backs the
 //! §9.3 2× rule: a provider may hold an assignment only while
 //! `stake ≥ 2 · Σ per-shard escrow` across its active assignments. That running
 //! sum is tracked in [`StakeLocked`] and enforced by
@@ -29,13 +30,16 @@ pub mod pallet {
     use argonaut_primitives_storage::interfaces::ProviderInterface;
     use frame_support::{
         pallet_prelude::*,
-        traits::{BalanceStatus, Currency, ReservableCurrency},
+        traits::{
+            fungible::{hold::Mutate as MutateHold, Inspect, Mutate},
+            tokens::{Fortitude, Precision, Restriction},
+        },
     };
     use frame_system::pallet_prelude::*;
     use sp_runtime::traits::{CheckedAdd, Saturating, Zero};
 
     pub type BalanceOf<T> =
-        <<T as Config>::Currency as Currency<<T as frame_system::Config>::AccountId>>::Balance;
+        <<T as Config>::Currency as Inspect<<T as frame_system::Config>::AccountId>>::Balance;
 
     #[pallet::pallet]
     pub struct Pallet<T>(_);
@@ -43,10 +47,24 @@ pub mod pallet {
     #[pallet::config]
     pub trait Config: frame_system::Config {
         type RuntimeEvent: From<Event<Self>> + IsType<<Self as frame_system::Config>::RuntimeEvent>;
-        type Currency: ReservableCurrency<Self::AccountId>;
+        /// Stake lives on hold under [`HoldReason::Stake`] (never on the shared
+        /// unnamed reserve, so a slash can only ever touch this pallet's own stake).
+        type Currency: Inspect<Self::AccountId>
+            + Mutate<Self::AccountId>
+            + MutateHold<Self::AccountId, Reason = Self::RuntimeHoldReason>;
+        /// Overarching hold reason (aggregated by `construct_runtime!`).
+        type RuntimeHoldReason: From<HoldReason>;
         /// Minimum stake to register (spec D.8 devnet default: `1_000 · ED`).
         #[pallet::constant]
         type MinStake: Get<BalanceOf<Self>>;
+    }
+
+    /// Reasons this pallet places a hold on funds.
+    #[pallet::composite_enum]
+    pub enum HoldReason {
+        /// Provider stake backing storage assignments.
+        #[codec(index = 0)]
+        Stake,
     }
 
     /// Provider lifecycle. `Deregistering` is reserved for a future unbonding
@@ -59,7 +77,7 @@ pub mod pallet {
 
     #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Clone, PartialEq, Eq, Debug)]
     pub struct ProviderInfo<Balance> {
-        /// Currently reserved stake (kept in sync with slashing).
+        /// Currently held stake (kept in sync with slashing).
         pub stake: Balance,
         pub iroh_node_id: [u8; 32],
         /// Opaque connection hint; the daemon interprets it.
@@ -100,13 +118,13 @@ pub mod pallet {
         NotRegistered,
         StakeTooLow,
         HasActiveAssignments,
-        /// Reserve failed — free balance below the requested stake.
+        /// Hold failed — free balance below the requested stake.
         InsufficientBalance,
     }
 
     #[pallet::call]
     impl<T: Config> Pallet<T> {
-        /// Register as a storage provider, reserving `stake` (`≥ MinStake`).
+        /// Register as a storage provider, holding `stake` (`≥ MinStake`).
         #[pallet::call_index(0)]
         #[pallet::weight(Weight::from_parts(10_000, 0))]
         pub fn register(
@@ -120,7 +138,8 @@ pub mod pallet {
             ensure!(!Providers::<T>::contains_key(&who), Error::<T>::AlreadyRegistered);
             ensure!(stake >= T::MinStake::get(), Error::<T>::StakeTooLow);
 
-            T::Currency::reserve(&who, stake).map_err(|_| Error::<T>::InsufficientBalance)?;
+            T::Currency::hold(&HoldReason::Stake.into(), &who, stake)
+                .map_err(|_| Error::<T>::InsufficientBalance)?;
 
             Providers::<T>::insert(
                 &who,
@@ -138,14 +157,14 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Reserve additional stake.
+        /// Hold additional stake.
         #[pallet::call_index(1)]
         #[pallet::weight(Weight::from_parts(10_000, 0))]
         pub fn top_up_stake(origin: OriginFor<T>, amount: BalanceOf<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             Providers::<T>::try_mutate(&who, |maybe| -> DispatchResult {
                 let p = maybe.as_mut().ok_or(Error::<T>::NotRegistered)?;
-                T::Currency::reserve(&who, amount)
+                T::Currency::hold(&HoldReason::Stake.into(), &who, amount)
                     .map_err(|_| Error::<T>::InsufficientBalance)?;
                 p.stake = p.stake.saturating_add(amount);
                 Ok(())
@@ -175,7 +194,7 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Deregister and unreserve the full remaining stake. Requires no active
+        /// Deregister and release the full remaining stake. Requires no active
         /// assignments (no unbonding period in v1 — D.13.7).
         #[pallet::call_index(3)]
         #[pallet::weight(Weight::from_parts(10_000, 0))]
@@ -184,7 +203,9 @@ pub mod pallet {
             let p = Providers::<T>::get(&who).ok_or(Error::<T>::NotRegistered)?;
             ensure!(p.active_assignments == 0, Error::<T>::HasActiveAssignments);
 
-            T::Currency::unreserve(&who, p.stake);
+            // Release whatever is actually held under our reason (BestEffort so a
+            // stake that drifted below `p.stake` can never wedge deregistration).
+            let _ = T::Currency::release(&HoldReason::Stake.into(), &who, p.stake, Precision::BestEffort);
             Providers::<T>::remove(&who);
             StakeLocked::<T>::remove(&who);
             Self::deposit_event(Event::Deregistered { who });
@@ -210,18 +231,25 @@ pub mod pallet {
             amount: BalanceOf<T>,
             beneficiary: &T::AccountId,
         ) -> BalanceOf<T> {
-            if !Providers::<T>::contains_key(who) {
+            let Some(p) = Providers::<T>::get(who) else { return Zero::zero() };
+            // Never slash more than the tracked stake. Combined with the named hold
+            // this makes it impossible to touch funds held for any other pallet.
+            let amount = amount.min(p.stake);
+            if amount.is_zero() {
                 return Zero::zero();
             }
-            // `repatriate_reserved` returns the portion it could NOT move.
-            let remainder = T::Currency::repatriate_reserved(
+            // `BestEffort` moves at most what is held under our reason; `Force`
+            // ignores freezes (same power as a slash).
+            let moved = T::Currency::transfer_on_hold(
+                &HoldReason::Stake.into(),
                 who,
                 beneficiary,
                 amount,
-                BalanceStatus::Free,
+                Precision::BestEffort,
+                Restriction::Free,
+                Fortitude::Force,
             )
-            .unwrap_or(amount);
-            let moved = amount.saturating_sub(remainder);
+            .unwrap_or_else(|_| Zero::zero());
             if !moved.is_zero() {
                 Providers::<T>::mutate(who, |maybe| {
                     if let Some(p) = maybe {

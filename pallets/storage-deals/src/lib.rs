@@ -44,7 +44,9 @@ pub mod pallet {
         PalletId,
     };
     use frame_system::pallet_prelude::*;
-    use sp_runtime::traits::{AccountIdConversion, CheckedMul, Saturating, Zero};
+    use sp_runtime::traits::{
+        AccountIdConversion, CheckedMul, Saturating, UniqueSaturatedInto, Zero,
+    };
     use sp_std::vec::Vec;
 
     pub type BalanceOf<T> =
@@ -422,7 +424,11 @@ pub mod pallet {
                 T::Currency::repatriate_reserved(&deal.client, &who, owed, BalanceStatus::Free)
                     .unwrap_or(owed);
             let paid = owed.saturating_sub(remainder);
-            a.claimed_through = upper;
+            // Advance the cursor only by the whole epochs actually paid for, so a
+            // short payment (escrow cap / reserve shortfall) is retried, not lost.
+            let price = deal.params.price_per_shard_epoch;
+            let paid_epochs: EpochIndex = (paid / price).unique_saturated_into();
+            a.claimed_through = a.claimed_through.saturating_add(paid_epochs.min(epochs));
             deal.escrow_remaining = deal.escrow_remaining.saturating_sub(paid);
             ShardAssignments::<T>::insert(deal_id, shard_idx, a);
             Deals::<T>::insert(deal_id, deal);

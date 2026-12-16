@@ -338,3 +338,31 @@ fn proof_context_reflects_state() {
         assert!(<StorageDeals as DealInspector<u64>>::proof_context(0, 0).is_none());
     });
 }
+
+#[test]
+fn claim_cursor_advances_only_by_amount_paid() {
+    new_test_ext().execute_with(|| {
+        Balances::make_free_balance_be(&CLIENT, 100_000);
+        for p in 1..=3u64 {
+            register_provider(p, 2_000);
+        }
+        assert_ok!(StorageDeals::create_deal(RuntimeOrigin::signed(CLIENT), make_params(2, 3, 100, 5)));
+        for (p, idx) in [(1u64, 0u16), (2, 1), (3, 2)] {
+            assert_ok!(StorageDeals::accept_shard(RuntimeOrigin::signed(p), 0, idx));
+        }
+        go_to_epoch(1);
+        activate(1, 0, 0, 0);
+        activate(2, 0, 1, 0);
+        activate(3, 0, 2, 0);
+
+        // Simulate a short escrow: only 150 left to pay although 2 epochs (200) vested.
+        crate::Deals::<Test>::mutate(0, |d| d.as_mut().unwrap().escrow_remaining = 150);
+        go_to_epoch(4); // upper = 3, claimed_through = 1 -> 2 epochs owed = 200
+        let before = Balances::free_balance(1);
+        assert_ok!(StorageDeals::claim_earnings(RuntimeOrigin::signed(1), 0, 0));
+        assert_eq!(Balances::free_balance(1), before + 150);
+        // Only one whole epoch was paid for: cursor moves 1 -> 2, not to 3.
+        assert_eq!(StorageDeals::assignment(0, 0).unwrap().claimed_through, 2);
+        assert_eq!(StorageDeals::deals(0).unwrap().escrow_remaining, 0);
+    });
+}

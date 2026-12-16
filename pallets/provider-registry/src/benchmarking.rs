@@ -1,7 +1,7 @@
 //! Benchmarks for `pallet-provider-registry` (placeholder weights, spec D.1 rule 8).
 use super::*;
 use frame_benchmarking::v2::*;
-use frame_support::traits::{Currency, Get};
+use frame_support::traits::{fungible::Mutate, Get};
 use frame_system::RawOrigin;
 use sp_runtime::traits::Saturating;
 
@@ -13,7 +13,7 @@ mod benchmarks {
     fn register() {
         let caller: T::AccountId = whitelisted_caller();
         let stake = T::MinStake::get();
-        T::Currency::make_free_balance_be(&caller, stake.saturating_add(stake));
+        T::Currency::set_balance(&caller, stake.saturating_add(stake));
 
         #[extrinsic_call]
         register(RawOrigin::Signed(caller.clone()), stake, [0u8; 32], Default::default(), stake);
@@ -25,7 +25,7 @@ mod benchmarks {
     fn deregister() {
         let caller: T::AccountId = whitelisted_caller();
         let stake = T::MinStake::get();
-        T::Currency::make_free_balance_be(&caller, stake.saturating_add(stake));
+        T::Currency::set_balance(&caller, stake.saturating_add(stake));
         Pallet::<T>::register(
             RawOrigin::Signed(caller.clone()).into(),
             stake,

@@ -259,6 +259,7 @@ parameter_types! {
 impl pallet_provider_registry::Config for Runtime {
     type RuntimeEvent = RuntimeEvent;
     type Currency = Balances;
+    type RuntimeHoldReason = RuntimeHoldReason;
     type MinStake = StorageMinStake;
 }
 
