@@ -197,6 +197,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "argon2"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
+dependencies = [
+ "base64ct",
+ "blake2 0.10.6",
+ "cpufeatures 0.2.17",
+ "password-hash",
+]
+
+[[package]]
 name = "argonaut-aggregator"
 version = "0.1.0"
 dependencies = [
@@ -262,6 +274,7 @@ dependencies = [
  "parity-scale-codec",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
+ "rpassword",
  "sc-basic-authorship",
  "sc-block-builder",
  "sc-chain-spec",
@@ -312,6 +325,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "fn-dsa",
+ "fn-dsa-comm",
  "fn-dsa-vrfy",
  "parity-scale-codec",
  "rand_chacha 0.3.1",
@@ -464,12 +478,17 @@ dependencies = [
 name = "argonaut-signer-core"
 version = "0.1.0"
 dependencies = [
+ "argon2",
  "argonaut-primitives-falcon",
  "blake2 0.10.6",
  "blake3",
  "bs58",
  "chacha20poly1305",
  "fn-dsa",
+ "fn-dsa-comm",
+ "fn-dsa-kgen",
+ "fn-dsa-sign",
+ "fn-dsa-vrfy",
  "hex",
  "parity-scale-codec",
  "rand_chacha 0.3.1",
