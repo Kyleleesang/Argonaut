@@ -68,10 +68,15 @@ enum Attempt {
 pub fn claimable_upper(
     current: EpochIndex,
     end_epoch: EpochIndex,
+    lost_epoch: Option<EpochIndex>,
     faulted: bool,
     fault_epoch: EpochIndex,
 ) -> EpochIndex {
     let mut upper = current.saturating_sub(1).min(end_epoch);
+    // A `Lost` deal stops vesting at `lost_epoch - 1` (no challenges possible after).
+    if let Some(lost) = lost_epoch.filter(|l| *l > 0) {
+        upper = upper.min(lost.saturating_sub(1));
+    }
     if faulted {
         upper = upper.min(fault_epoch.saturating_sub(1));
     }
@@ -209,7 +214,8 @@ impl Responder {
             _ => return Ok(false),
         };
         let Some(deal) = self.chain.deal(h.deal_id).await? else { return Ok(false) };
-        let upper = claimable_upper(current, deal.end_epoch, faulted, a.fault_epoch);
+        let lost_epoch = (deal.state == pallet_storage_deals::DealState::Lost).then_some(deal.lost_epoch);
+        let upper = claimable_upper(current, deal.end_epoch, lost_epoch, faulted, a.fault_epoch);
         if upper <= a.claimed_through {
             return Ok(false);
         }
@@ -330,12 +336,15 @@ mod tests {
     #[test]
     fn claimable_upper_matches_the_pallet_vesting_rule() {
         // Normal: paid through the previous epoch, capped at deal end.
-        assert_eq!(claimable_upper(10, 100, false, 0), 9);
-        assert_eq!(claimable_upper(200, 100, false, 0), 100);
+        assert_eq!(claimable_upper(10, 100, None, false, 0), 9);
+        assert_eq!(claimable_upper(200, 100, None, false, 0), 100);
         // Faulted: cut off before the fault epoch.
-        assert_eq!(claimable_upper(50, 100, true, 20), 19);
+        assert_eq!(claimable_upper(50, 100, None, true, 20), 19);
+        // Lost deal: cut off before the lost epoch.
+        assert_eq!(claimable_upper(50, 100, Some(30), false, 0), 29);
+        assert_eq!(claimable_upper(50, 100, Some(0), false, 0), 49);
         // Epoch 0 / not-yet-active deal: nothing to claim.
-        assert_eq!(claimable_upper(0, 0, false, 0), 0);
-        assert_eq!(claimable_upper(5, 0, false, 0), 0);
+        assert_eq!(claimable_upper(0, 0, None, false, 0), 0);
+        assert_eq!(claimable_upper(5, 0, None, false, 0), 0);
     }
 }

@@ -38,7 +38,9 @@ impl ChainClient {
     }
 
     /// Settle the freshest voucher the provider has received for `channel_id`.
-    /// Callable repeatedly with an ever-larger `voucher.cumulative`.
+    /// Callable repeatedly with an ever-larger `voucher.cumulative`; the pallet
+    /// pays `min(cumulative, deposit) - claimed` (payee only, also after expiry
+    /// and during the close grace period).
     #[allow(clippy::too_many_arguments)]
     pub async fn settle_channel(
         &self,
@@ -53,6 +55,48 @@ impl ChainClient {
     ) -> Result<H256, ClientError> {
         let call: RuntimeCall =
             runtime::PaymentChannelsCall::settle { channel_id, voucher, sig, pk }.into();
+        self.submit_call(call, mode, signing_key, signer_account, rng).await
+    }
+
+    /// Payee-side `close` (call_index 2): refund `deposit - claimed` to the
+    /// payer immediately. Payee only.
+    pub async fn close_channel(
+        &self,
+        channel_id: ChannelId,
+        mode: SignMode,
+        signing_key: &[u8],
+        signer_account: &AccountId,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<H256, ClientError> {
+        let call: RuntimeCall = runtime::PaymentChannelsCall::close { channel_id }.into();
+        self.submit_call(call, mode, signing_key, signer_account, rng).await
+    }
+
+    /// Payer-side phase 1 (call_index 3): only after `expiry`; starts the
+    /// `SettleGraceBlocks` window during which the payee can still settle.
+    pub async fn initiate_close_channel(
+        &self,
+        channel_id: ChannelId,
+        mode: SignMode,
+        signing_key: &[u8],
+        signer_account: &AccountId,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<H256, ClientError> {
+        let call: RuntimeCall = runtime::PaymentChannelsCall::initiate_close { channel_id }.into();
+        self.submit_call(call, mode, signing_key, signer_account, rng).await
+    }
+
+    /// Phase 2 (call_index 4, anyone): once `channel.close_at` has passed,
+    /// refund `deposit - claimed` and remove the channel.
+    pub async fn finalize_close_channel(
+        &self,
+        channel_id: ChannelId,
+        mode: SignMode,
+        signing_key: &[u8],
+        signer_account: &AccountId,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<H256, ClientError> {
+        let call: RuntimeCall = runtime::PaymentChannelsCall::finalize_close { channel_id }.into();
         self.submit_call(call, mode, signing_key, signer_account, rng).await
     }
 }
