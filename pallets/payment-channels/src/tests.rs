@@ -67,7 +67,7 @@ fn open_reserves_deposit() {
         assert_ok!(PaymentChannels::open(RuntimeOrigin::signed(from.clone()), provider(), 1_000, 50));
         assert_eq!(Balances::reserved_balance(&from), 1_000);
         let ch = PaymentChannels::channels(0).unwrap();
-        assert_eq!(ch, Channel { from, to: provider(), deposit: 1_000, claimed: 0, expiry: 51 });
+        assert_eq!(ch, Channel { from, to: provider(), deposit: 1_000, claimed: 0, expiry: 51, close_at: None });
     });
 }
 
@@ -211,18 +211,132 @@ fn close_by_provider_refunds_remainder() {
 }
 
 #[test]
-fn close_by_client_requires_expiry() {
+fn client_close_is_two_phase_with_settle_grace() {
     new_test_ext().execute_with(|| {
-        let (from, _sk, _pk) = client(9);
+        let (from, sk, pk) = client(9);
         Balances::make_free_balance_be(&from, 10_000);
+        fund_provider();
         assert_ok!(PaymentChannels::open(RuntimeOrigin::signed(from.clone()), provider(), 1_000, 50));
-        // Before expiry (block 1 < 51): client cannot close.
+        // The payee's immediate close is not available to the client.
         assert_noop!(
             PaymentChannels::close(RuntimeOrigin::signed(from.clone()), 0),
+            Error::<Test>::NotPayee
+        );
+        // Before expiry (block 1 < 51): cannot even initiate.
+        assert_noop!(
+            PaymentChannels::initiate_close(RuntimeOrigin::signed(from.clone()), 0),
             Error::<Test>::NotExpired
         );
         System::set_block_number(51);
-        assert_ok!(PaymentChannels::close(RuntimeOrigin::signed(from.clone()), 0));
+        assert_noop!(
+            PaymentChannels::initiate_close(RuntimeOrigin::signed(provider()), 0),
+            Error::<Test>::NotPayer
+        );
+        assert_ok!(PaymentChannels::initiate_close(RuntimeOrigin::signed(from.clone()), 0));
+        assert_noop!(
+            PaymentChannels::initiate_close(RuntimeOrigin::signed(from.clone()), 0),
+            Error::<Test>::AlreadyClosing
+        );
+        System::assert_last_event(
+            Event::ChannelCloseInitiated { channel_id: 0, finalize_at: 56 }.into(),
+        );
+        // Grace (5 blocks): cannot finalize yet, but the payee can still settle.
+        System::set_block_number(55);
+        assert_noop!(
+            PaymentChannels::finalize_close(RuntimeOrigin::signed(from.clone()), 0),
+            Error::<Test>::GraceNotElapsed
+        );
+        let v = Voucher { channel_id: 0, cumulative: 300 };
+        assert_ok!(PaymentChannels::settle(
+            RuntimeOrigin::signed(provider()),
+            0,
+            v.clone(),
+            voucher_sig(&sk, &v),
+            Some(pk),
+        ));
+        System::set_block_number(56);
+        assert_ok!(PaymentChannels::finalize_close(RuntimeOrigin::signed(AccountId32::from([7u8; 32])), 0));
+        assert!(PaymentChannels::channels(0).is_none());
         assert_eq!(Balances::reserved_balance(&from), 0);
+        assert_eq!(Balances::free_balance(&from), 10_000 - 300);
+    });
+}
+
+#[test]
+fn finalize_requires_initiate() {
+    new_test_ext().execute_with(|| {
+        let (from, _sk, _pk) = client(10);
+        Balances::make_free_balance_be(&from, 10_000);
+        assert_ok!(PaymentChannels::open(RuntimeOrigin::signed(from.clone()), provider(), 1_000, 50));
+        System::set_block_number(500);
+        assert_noop!(
+            PaymentChannels::finalize_close(RuntimeOrigin::signed(from), 0),
+            Error::<Test>::NotClosing
+        );
+    });
+}
+
+#[test]
+fn settle_caps_voucher_above_deposit() {
+    new_test_ext().execute_with(|| {
+        let (from, sk, pk) = client(11);
+        Balances::make_free_balance_be(&from, 10_000);
+        fund_provider();
+        assert_ok!(PaymentChannels::open(RuntimeOrigin::signed(from.clone()), provider(), 1_000, 50));
+        let v = Voucher { channel_id: 0, cumulative: 5_000 };
+        assert_ok!(PaymentChannels::settle(
+            RuntimeOrigin::signed(provider()),
+            0,
+            v.clone(),
+            voucher_sig(&sk, &v),
+            Some(pk.clone()),
+        ));
+        assert_eq!(Balances::free_balance(&provider()), PROVIDER_INIT + 1_000);
+        assert_eq!(PaymentChannels::channels(0).unwrap().claimed, 1_000);
+        // Deposit exhausted: a higher voucher has nothing left to pay.
+        let v2 = Voucher { channel_id: 0, cumulative: 6_000 };
+        assert_noop!(
+            PaymentChannels::settle(
+                RuntimeOrigin::signed(provider()),
+                0,
+                v2.clone(),
+                voucher_sig(&sk, &v2),
+                Some(pk),
+            ),
+            Error::<Test>::NothingToSettle
+        );
+    });
+}
+
+#[test]
+fn short_payment_advances_claimed_only_by_amount_paid() {
+    use frame_support::traits::ReservableCurrency;
+    new_test_ext().execute_with(|| {
+        let (from, sk, pk) = client(12);
+        Balances::make_free_balance_be(&from, 10_000);
+        fund_provider();
+        assert_ok!(PaymentChannels::open(RuntimeOrigin::signed(from.clone()), provider(), 1_000, 50));
+        // Externally shrink the reserve so only 400 of the 1_000 is payable.
+        let _ = Balances::unreserve(&from, 600);
+        let v = Voucher { channel_id: 0, cumulative: 1_000 };
+        assert_ok!(PaymentChannels::settle(
+            RuntimeOrigin::signed(provider()),
+            0,
+            v.clone(),
+            voucher_sig(&sk, &v),
+            Some(pk.clone()),
+        ));
+        assert_eq!(Balances::free_balance(&provider()), PROVIDER_INIT + 400);
+        assert_eq!(PaymentChannels::channels(0).unwrap().claimed, 400);
+        // Once funds are back, the same voucher pays the shortfall.
+        assert_ok!(Balances::reserve(&from, 600));
+        assert_ok!(PaymentChannels::settle(
+            RuntimeOrigin::signed(provider()),
+            0,
+            v.clone(),
+            voucher_sig(&sk, &v),
+            Some(pk),
+        ));
+        assert_eq!(Balances::free_balance(&provider()), PROVIDER_INIT + 1_000);
     });
 }

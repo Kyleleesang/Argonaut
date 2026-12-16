@@ -9,6 +9,13 @@
 //!
 //! The ~666-byte Falcon voucher signatures live entirely off-chain; a single
 //! on-chain `settle` finalizes the total.
+//!
+//! # Closing (two-phase for the payer)
+//! The payee (`to`) may `close` at any time (it only forgoes its own unsettled
+//! claim). The payer (`from`) must `initiate_close` after `expiry`, then anyone
+//! may `finalize_close` once `SettleGraceBlocks` have passed. `settle` keeps
+//! working through that grace period, so a payee that was offline at expiry still
+//! gets to sweep its freshest voucher before the refund.
 #![cfg_attr(not(feature = "std"), no_std)]
 
 pub use pallet::*;
@@ -48,6 +55,10 @@ pub mod pallet {
         type KeyProvider: KeyProvider<Self::AccountId>;
         #[pallet::constant]
         type MinDeposit: Get<BalanceOf<Self>>;
+        /// Blocks between `initiate_close` and `finalize_close`, during which the
+        /// payee can still `settle`.
+        #[pallet::constant]
+        type SettleGraceBlocks: Get<BlockNumberFor<Self>>;
     }
 
     #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Clone, PartialEq, Eq, Debug)]
@@ -57,6 +68,8 @@ pub mod pallet {
         pub deposit: Balance,
         pub claimed: Balance, // cumulative already settled
         pub expiry: BlockNumber,
+        /// Set by `initiate_close`: the block from which `finalize_close` may run.
+        pub close_at: Option<BlockNumber>,
     }
 
     #[pallet::storage]
@@ -79,6 +92,7 @@ pub mod pallet {
         ChannelOpened { channel_id: ChannelId, from: T::AccountId, to: T::AccountId },
         ChannelSettled { channel_id: ChannelId, paid: BalanceOf<T> },
         ChannelClosed { channel_id: ChannelId },
+        ChannelCloseInitiated { channel_id: ChannelId, finalize_at: BlockNumberFor<T> },
     }
 
     #[pallet::error]
@@ -100,8 +114,18 @@ pub mod pallet {
         /// Voucher's `channel_id` does not match.
         WrongChannel,
         Overflow,
-        /// `from` tried to close before expiry.
+        /// `from` tried to initiate a close before expiry.
         NotExpired,
+        /// Caller is not the channel payer (`from`).
+        NotPayer,
+        /// `initiate_close` was already called.
+        AlreadyClosing,
+        /// `finalize_close` before `initiate_close`.
+        NotClosing,
+        /// `finalize_close` before the settle grace period elapsed.
+        GraceNotElapsed,
+        /// The channel's deposit is already fully paid out.
+        NothingToSettle,
     }
 
     #[pallet::call]
@@ -131,14 +155,22 @@ pub mod pallet {
                     deposit,
                     claimed: Zero::zero(),
                     expiry,
+                    close_at: None,
                 },
             );
             Self::deposit_event(Event::ChannelOpened { channel_id, from, to });
             Ok(())
         }
 
-        /// Settle a voucher: sweep `cumulative − claimed` from the client's reserve
-        /// to the provider. Callable repeatedly with increasing `cumulative`.
+        /// Settle a voucher: sweep `min(cumulative, deposit) − claimed` from the
+        /// client's reserve to the provider. Callable repeatedly with increasing
+        /// `cumulative`, including after `expiry` and during the close grace period
+        /// (until `finalize_close`/`close` removes the channel).
+        ///
+        /// A voucher above the deposit is not an error: it pays out the remaining
+        /// deposit (`NothingToSettle` once that is exhausted). `claimed` advances only
+        /// by what was actually paid, so a short payment can be retried with the same
+        /// voucher.
         #[pallet::call_index(1)]
         #[pallet::weight(Weight::from_parts(10_000, 0))]
         pub fn settle(
@@ -174,45 +206,83 @@ pub mod pallet {
 
             let cumulative: BalanceOf<T> =
                 voucher.cumulative.try_into().map_err(|_| Error::<T>::Overflow)?;
-            ensure!(
-                cumulative > channel.claimed && cumulative <= channel.deposit,
-                Error::<T>::BadVoucher
-            );
-            let owed = cumulative.saturating_sub(channel.claimed);
-            let _ = T::Currency::repatriate_reserved(
+            ensure!(cumulative > channel.claimed, Error::<T>::BadVoucher);
+            let payable = cumulative.min(channel.deposit);
+            let owed = payable.saturating_sub(channel.claimed);
+            ensure!(!owed.is_zero(), Error::<T>::NothingToSettle);
+            // `repatriate_reserved` returns the part it could NOT move.
+            let remainder = T::Currency::repatriate_reserved(
                 &channel.from,
                 &channel.to,
                 owed,
                 BalanceStatus::Free,
-            );
-            channel.claimed = cumulative;
+            )
+            .unwrap_or(owed);
+            let paid = owed.saturating_sub(remainder);
+            channel.claimed = channel.claimed.saturating_add(paid);
             Channels::<T>::insert(channel_id, channel);
-            Self::deposit_event(Event::ChannelSettled { channel_id, paid: owed });
+            Self::deposit_event(Event::ChannelSettled { channel_id, paid });
             Ok(())
         }
 
-        /// Close a channel: refund `deposit − claimed` to the client. The provider
-        /// (`to`) may close any time; the client (`from`) only after `expiry`.
+        /// Payee-side close: refund `deposit − claimed` to the client immediately.
+        /// Only the payee (`to`) may call this; the payer uses
+        /// `initiate_close` + `finalize_close`.
         #[pallet::call_index(2)]
         #[pallet::weight(Weight::from_parts(10_000, 0))]
         pub fn close(origin: OriginFor<T>, channel_id: ChannelId) -> DispatchResult {
             let who = ensure_signed(origin)?;
             let channel = Channels::<T>::get(channel_id).ok_or(Error::<T>::ChannelNotFound)?;
-            if who == channel.to {
-                // ok any time
-            } else if who == channel.from {
-                ensure!(
-                    frame_system::Pallet::<T>::block_number() >= channel.expiry,
-                    Error::<T>::NotExpired
-                );
-            } else {
-                return Err(Error::<T>::NotParty.into());
-            }
+            ensure!(who == channel.to, Error::<T>::NotPayee);
+            Self::do_close(channel_id, channel);
+            Ok(())
+        }
+
+        /// Payer-side phase 1: after `expiry`, start the close. The channel stays
+        /// open for `settle` for `SettleGraceBlocks`.
+        #[pallet::call_index(3)]
+        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        pub fn initiate_close(origin: OriginFor<T>, channel_id: ChannelId) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            let mut channel =
+                Channels::<T>::get(channel_id).ok_or(Error::<T>::ChannelNotFound)?;
+            ensure!(who == channel.from, Error::<T>::NotPayer);
+            let now = frame_system::Pallet::<T>::block_number();
+            ensure!(now >= channel.expiry, Error::<T>::NotExpired);
+            ensure!(channel.close_at.is_none(), Error::<T>::AlreadyClosing);
+            let finalize_at = now.saturating_add(T::SettleGraceBlocks::get());
+            channel.close_at = Some(finalize_at);
+            Channels::<T>::insert(channel_id, channel);
+            Self::deposit_event(Event::ChannelCloseInitiated { channel_id, finalize_at });
+            Ok(())
+        }
+
+        /// Phase 2 (anyone): once the grace period has passed, refund
+        /// `deposit − claimed` to the client and remove the channel.
+        #[pallet::call_index(4)]
+        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        pub fn finalize_close(origin: OriginFor<T>, channel_id: ChannelId) -> DispatchResult {
+            ensure_signed(origin)?;
+            let channel = Channels::<T>::get(channel_id).ok_or(Error::<T>::ChannelNotFound)?;
+            let at = channel.close_at.ok_or(Error::<T>::NotClosing)?;
+            ensure!(
+                frame_system::Pallet::<T>::block_number() >= at,
+                Error::<T>::GraceNotElapsed
+            );
+            Self::do_close(channel_id, channel);
+            Ok(())
+        }
+    }
+
+    impl<T: Config> Pallet<T> {
+        fn do_close(
+            channel_id: ChannelId,
+            channel: Channel<T::AccountId, BalanceOf<T>, BlockNumberFor<T>>,
+        ) {
             let refund = channel.deposit.saturating_sub(channel.claimed);
             T::Currency::unreserve(&channel.from, refund);
             Channels::<T>::remove(channel_id);
             Self::deposit_event(Event::ChannelClosed { channel_id });
-            Ok(())
         }
     }
 }

@@ -258,6 +258,12 @@ parameter_types! {
         pallet_storage_deals::parameters::ACTIVATION_TIMEOUT_EPOCHS;
     pub const CloseGraceEpochs: u32 = pallet_storage_deals::parameters::CLOSE_GRACE_EPOCHS;
     pub const CancelFeeEpochs: u32 = pallet_storage_deals::parameters::CANCEL_FEE_EPOCHS;
+    pub const StorageMinPrice: Balance =
+        pallet_storage_deals::parameters::MIN_PRICE_PER_SHARD_EPOCH;
+    pub const StorageRepairBountyProofs: u32 =
+        pallet_storage_deals::parameters::REPAIR_BOUNTY_PROOFS;
+    pub const StorageAcceptBond: Balance =
+        pallet_storage_deals::parameters::ACCEPT_BOND_ED_MULTIPLE * EXISTENTIAL_DEPOSIT;
     pub const StorageEpochDuration: BlockNumber =
         pallet_storage_proofs::parameters::EPOCH_DURATION_BLOCKS;
     pub const StorageBeaconDelay: BlockNumber =
@@ -270,8 +276,17 @@ parameter_types! {
         pallet_storage_proofs::parameters::MISSED_PROOF_SLASH_ED_MULTIPLE * EXISTENTIAL_DEPOSIT;
     pub const StorageFaultSlash: Balance =
         pallet_storage_proofs::parameters::FAULT_SLASH_ED_MULTIPLE * EXISTENTIAL_DEPOSIT;
-    pub const StorageMaxConsecutiveMisses: u8 =
-        pallet_storage_proofs::parameters::MAX_CONSECUTIVE_MISSES;
+    pub const StorageMaxMissesInWindow: u8 =
+        pallet_storage_proofs::parameters::MAX_MISSES_IN_WINDOW;
+    pub const StorageMissWindow: u32 = pallet_storage_proofs::parameters::MISS_WINDOW_EPOCHS;
+    pub const StorageMissEscrowShare: Perbill =
+        Perbill::from_percent(pallet_storage_proofs::parameters::MISS_ESCROW_SHARE_PERCENT);
+    pub const StorageReporterShare: Perbill =
+        Perbill::from_percent(pallet_storage_proofs::parameters::REPORTER_SHARE_PERCENT);
+    pub const StorageFaultEscrowMultiple: u32 =
+        pallet_storage_proofs::parameters::FAULT_SLASH_ESCROW_MULTIPLE;
+    pub const ChannelSettleGrace: BlockNumber =
+        pallet_payment_channels::parameters::SETTLE_GRACE_BLOCKS;
     pub const ChannelMinDeposit: Balance =
         pallet_payment_channels::parameters::MIN_DEPOSIT_ED_MULTIPLE * EXISTENTIAL_DEPOSIT;
 }
@@ -279,6 +294,7 @@ parameter_types! {
 impl pallet_provider_registry::Config for Runtime {
     type RuntimeEvent = RuntimeEvent;
     type Currency = Balances;
+    type RuntimeHoldReason = RuntimeHoldReason;
     type MinStake = StorageMinStake;
 }
 
@@ -293,6 +309,9 @@ impl pallet_storage_deals::Config for Runtime {
     type ActivationTimeoutEpochs = ActivationTimeoutEpochs;
     type CloseGraceEpochs = CloseGraceEpochs;
     type CancelFeeEpochs = CancelFeeEpochs;
+    type AcceptBond = StorageAcceptBond;
+    type RepairBountyProofs = StorageRepairBountyProofs;
+    type MinPricePerShardEpoch = StorageMinPrice;
 }
 
 impl pallet_storage_proofs::Config for Runtime {
@@ -306,7 +325,11 @@ impl pallet_storage_proofs::Config for Runtime {
     type ReportWindowEpochs = StorageReportWindow;
     type MissedProofSlash = StorageMissedProofSlash;
     type FaultSlash = StorageFaultSlash;
-    type MaxConsecutiveMisses = StorageMaxConsecutiveMisses;
+    type MissEscrowShare = StorageMissEscrowShare;
+    type ReporterShare = StorageReporterShare;
+    type FaultSlashEscrowMultiple = StorageFaultEscrowMultiple;
+    type MissWindowEpochs = StorageMissWindow;
+    type MaxMissesInWindow = StorageMaxMissesInWindow;
 }
 
 impl pallet_payment_channels::Config for Runtime {
@@ -314,6 +337,7 @@ impl pallet_payment_channels::Config for Runtime {
     type Currency = Balances;
     type KeyProvider = FalconRegistry;
     type MinDeposit = ChannelMinDeposit;
+    type SettleGraceBlocks = ChannelSettleGrace;
 }
 
 // ── Construct runtime ─────────────────────────────────────────────────────────

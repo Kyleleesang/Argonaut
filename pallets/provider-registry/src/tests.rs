@@ -166,3 +166,55 @@ fn note_fault_increments_counter() {
         assert_eq!(ProviderRegistry::providers(PROVIDER).unwrap().faults, 2);
     });
 }
+
+// ── S-8: stake is held under HoldReason::Stake; slash is capped at stake ─────
+
+fn stake_hold(who: u64) -> u128 {
+    use frame_support::traits::fungible::InspectHold;
+    <Balances as InspectHold<u64>>::balance_on_hold(&crate::HoldReason::Stake.into(), &who)
+}
+
+#[test]
+fn stake_is_held_under_named_reason() {
+    new_test_ext().execute_with(|| {
+        register(PROVIDER, 1_000);
+        assert_eq!(stake_hold(PROVIDER), 1_000);
+        assert_ok!(ProviderRegistry::top_up_stake(RuntimeOrigin::signed(PROVIDER), 500));
+        assert_eq!(stake_hold(PROVIDER), 1_500);
+        assert_ok!(ProviderRegistry::deregister(RuntimeOrigin::signed(PROVIDER)));
+        assert_eq!(stake_hold(PROVIDER), 0);
+        assert_eq!(Balances::reserved_balance(PROVIDER), 0);
+    });
+}
+
+#[test]
+fn slash_is_capped_at_stake_and_spares_other_reserves() {
+    use frame_support::traits::ReservableCurrency;
+    new_test_ext().execute_with(|| {
+        register(PROVIDER, 1_000);
+        // Funds reserved by some other pallet (unnamed reserve) must be untouchable.
+        assert_ok!(Balances::reserve(&PROVIDER, 400));
+        Balances::make_free_balance_be(&BENEFICIARY, 10);
+
+        let moved = <ProviderRegistry as ProviderInterface<u64, u128>>::slash(
+            &PROVIDER,
+            5_000,
+            &BENEFICIARY,
+        );
+
+        assert_eq!(moved, 1_000, "capped at the provider's stake");
+        assert_eq!(ProviderRegistry::providers(PROVIDER).unwrap().stake, 0);
+        assert_eq!(stake_hold(PROVIDER), 0);
+        assert_eq!(Balances::reserved_balance(PROVIDER), 400, "foreign reserve intact");
+        assert_eq!(Balances::free_balance(BENEFICIARY), 1_010);
+
+        // A further slash finds nothing to take.
+        let again = <ProviderRegistry as ProviderInterface<u64, u128>>::slash(
+            &PROVIDER,
+            100,
+            &BENEFICIARY,
+        );
+        assert_eq!(again, 0);
+        assert_eq!(Balances::reserved_balance(PROVIDER), 400);
+    });
+}

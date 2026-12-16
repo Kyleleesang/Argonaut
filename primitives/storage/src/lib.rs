@@ -264,20 +264,32 @@ pub mod interfaces {
 
     /// Read-only view `storage-proofs` needs to validate a proof or miss report,
     /// returned only when the deal is chargeable (`Active`/`Degraded`) and the
-    /// assignment exists and is `Activated`. Frame-free / balance-free by design.
+    /// assignment exists and is `Activated`. Frame-free by design; `Balance` is the
+    /// runtime's balance type.
     #[derive(Clone, PartialEq, Eq, Debug)]
-    pub struct ProofContext<AccountId> {
+    pub struct ProofContext<AccountId, Balance> {
         pub provider: AccountId,
         pub client: AccountId,
         pub shard_root: [u8; 32],
         pub shard_size: u64,
         pub challenge_rate_ppm: u32,
         pub end_epoch: EpochIndex,
+        /// Epoch this assignment (re)started service. Challenges for epochs
+        /// `<= activated_epoch` can never be charged to this provider.
+        pub activated_epoch: EpochIndex,
+        /// The deal's per-shard-epoch price (what one epoch of vesting is worth).
+        pub price_per_shard_epoch: Balance,
+        /// The assignment's per-shard escrow (`price * duration`): its share of the
+        /// provider's `StakeLocked`, the base slashes are proportioned to.
+        pub escrow_per_shard: Balance,
     }
 
     /// Implemented by `storage-deals`; consumed by `storage-proofs` (read side).
-    pub trait DealInspector<AccountId> {
-        fn proof_context(deal: DealId, shard: ShardIndex) -> Option<ProofContext<AccountId>>;
+    pub trait DealInspector<AccountId, Balance> {
+        fn proof_context(
+            deal: DealId,
+            shard: ShardIndex,
+        ) -> Option<ProofContext<AccountId, Balance>>;
     }
 
     /// Implemented by `storage-proofs`; consumed by `storage-deals::close_deal`
@@ -301,6 +313,9 @@ pub mod interfaces {
             provider: &AccountId,
             repair_bounty: Balance,
         );
+        /// A valid proof was just accepted for `(deal, shard)`: lets the deals
+        /// pallet vest the repair bounty to a repair provider proof by proof.
+        fn on_proof_accepted(deal: DealId, shard: ShardIndex);
     }
 }
 

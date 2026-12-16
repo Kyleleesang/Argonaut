@@ -28,11 +28,13 @@ impl pallet_balances::Config for Test {
     type AccountStore = System;
     type Balance = u128;
     type ExistentialDeposit = ConstU128<1>;
+    type RuntimeHoldReason = RuntimeHoldReason;
 }
 
 impl pallet_provider_registry::Config for Test {
     type RuntimeEvent = RuntimeEvent;
     type Currency = Balances;
+    type RuntimeHoldReason = RuntimeHoldReason;
     type MinStake = ConstU128<1_000>;
 }
 
@@ -62,7 +64,18 @@ impl EpochProvider for MockEpochs {
 /// No-op proof pruner (the real one lives in `pallet-storage-proofs`).
 pub struct MockProofs;
 impl ProofPruner for MockProofs {
-    fn on_deal_closed(_deal: DealId, _n: ShardIndex) {}
+    fn on_deal_closed(deal: DealId, n: ShardIndex) {
+        PRUNED.with(|p| p.borrow_mut().push((deal, n)));
+    }
+}
+
+thread_local! {
+    static PRUNED: core::cell::RefCell<Vec<(DealId, ShardIndex)>> =
+        core::cell::RefCell::new(Vec::new());
+}
+/// `(deal, n)` pairs the pruner was asked to clear, in call order.
+pub fn pruned() -> Vec<(DealId, ShardIndex)> {
+    PRUNED.with(|p| p.borrow().clone())
 }
 
 parameter_types! {
@@ -71,6 +84,9 @@ parameter_types! {
     pub const ActivationTimeout: EpochIndex = 2;
     pub const CloseGrace: EpochIndex = 8;
     pub const CancelFee: EpochIndex = 2;
+    pub const AcceptBondAmt: u128 = 50;
+    pub const RepairProofs: u32 = 4;
+    pub const MinPrice: u128 = 1;
 }
 
 impl pallet_storage_deals::Config for Test {
@@ -84,6 +100,9 @@ impl pallet_storage_deals::Config for Test {
     type ActivationTimeoutEpochs = ActivationTimeout;
     type CloseGraceEpochs = CloseGrace;
     type CancelFeeEpochs = CancelFee;
+    type AcceptBond = AcceptBondAmt;
+    type RepairBountyProofs = RepairProofs;
+    type MinPricePerShardEpoch = MinPrice;
 }
 
 /// Jump to the first block of epoch `e`.
