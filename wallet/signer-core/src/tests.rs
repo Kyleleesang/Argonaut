@@ -89,7 +89,7 @@ fn raw_signature_passes_host_function_verify() {
 #[test]
 fn keystore_seal_open_round_trip_encrypted() {
     let kp = generate_keypair(&mut rng(7));
-    let file = keystore::seal(&kp, Some("hunter2"), &mut rng(8)).unwrap();
+    let file = keystore::seal_with_params(&kp, Some("hunter2"), &mut rng(8), fast()).unwrap();
     assert!(file.encrypted);
     assert_eq!(file.open(Some("hunter2")).unwrap(), kp.signing_key);
     assert!(file.open(Some("wrong")).is_err());
@@ -110,15 +110,96 @@ fn keystore_plaintext_round_trip() {
 #[test]
 fn keystore_json_format_is_stable() {
     let kp = generate_keypair(&mut rng(11));
-    let file = keystore::seal(&kp, Some("pw"), &mut rng(12)).unwrap();
+    let file = keystore::seal_with_params(&kp, Some("pw"), &mut rng(12), fast()).unwrap();
     let value: serde_json::Value =
         serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
     let mut keys: Vec<&str> = value.as_object().unwrap().keys().map(|s| s.as_str()).collect();
     keys.sort_unstable();
     assert_eq!(
         keys,
-        ["address", "encrypted", "kdf_salt", "nonce", "public_key", "secret_key"]
+        ["address", "encrypted", "kdf", "kdf_salt", "nonce", "public_key", "secret_key", "version"]
     );
+}
+
+fn fast() -> keystore::KdfParams {
+    keystore::KdfParams::test_fast()
+}
+
+/// Build a legacy v1 file exactly as the old `seal` did.
+fn legacy_v1_file(kp: &Keypair, passphrase: &str) -> keystore::FalconKeystoreFile {
+    use chacha20poly1305::{aead::{Aead, KeyInit}, ChaCha20Poly1305, Nonce};
+    let salt = [3u8; 16];
+    let nonce = [4u8; 12];
+    let mut material = salt.to_vec();
+    material.extend_from_slice(passphrase.as_bytes());
+    let key = blake3::derive_key(keystore::KDF_CONTEXT, &material);
+    let ct = ChaCha20Poly1305::new((&key).into())
+        .encrypt(Nonce::from_slice(&nonce), kp.signing_key.as_ref())
+        .unwrap();
+    let json = serde_json::json!({
+        "address": ss58::ss58_address(&account_id(&kp.verifying_key)),
+        "public_key": hex::encode(&kp.verifying_key),
+        "encrypted": true,
+        "secret_key": hex::encode(ct),
+        "kdf_salt": hex::encode(salt),
+        "nonce": hex::encode(nonce),
+    });
+    serde_json::from_value(json).unwrap()
+}
+
+#[test]
+fn keystore_v1_still_opens_and_v2_is_written() {
+    let kp = generate_keypair(&mut rng(13));
+    let old = legacy_v1_file(&kp, "pw");
+    assert_eq!(old.version, 1);
+    assert_eq!(old.open(Some("pw")).unwrap(), kp.signing_key);
+    assert!(old.open(Some("nope")).is_err());
+
+    let new = keystore::seal_with_params(&kp, Some("pw"), &mut rng(14), fast()).unwrap();
+    assert_eq!(new.version, keystore::KEYSTORE_VERSION);
+    assert_eq!(new.kdf, Some(fast()));
+    assert_eq!(new.open(Some("pw")).unwrap(), kp.signing_key);
+}
+
+#[test]
+fn keystore_default_params_meet_floor() {
+    let p = keystore::DEFAULT_KDF_PARAMS;
+    assert!(p.m_kib >= 64 * 1024 && p.t >= 3 && p.p == 1);
+}
+
+#[test]
+fn keystore_rejects_address_mismatch() {
+    let kp = generate_keypair(&mut rng(15));
+    let other = generate_keypair(&mut rng(16));
+    let mut file = keystore::seal_with_params(&kp, Some("pw"), &mut rng(17), fast()).unwrap();
+    file.address = ss58::ss58_address(&account_id(&other.verifying_key));
+    assert!(file.open(Some("pw")).is_err());
+
+    let mut plain = keystore::seal(&kp, None, &mut rng(18)).unwrap();
+    plain.address = file.address.clone();
+    assert!(plain.open(None).is_err());
+}
+
+#[test]
+fn keystore_v2_binds_public_key_as_aad() {
+    let kp = generate_keypair(&mut rng(19));
+    let other = generate_keypair(&mut rng(20));
+    let mut file = keystore::seal_with_params(&kp, Some("pw"), &mut rng(21), fast()).unwrap();
+    // Swap in a different pk and a matching address: only the AAD can catch it.
+    file.public_key = other.verifying_key.clone();
+    file.address = ss58::ss58_address(&account_id(&other.verifying_key));
+    assert!(file.open(Some("pw")).is_err());
+}
+
+#[test]
+fn keystore_rejects_unknown_version_and_hostile_params() {
+    let kp = generate_keypair(&mut rng(22));
+    let mut file = keystore::seal_with_params(&kp, Some("pw"), &mut rng(23), fast()).unwrap();
+    file.kdf = Some(keystore::KdfParams { m_kib: u32::MAX, t: 1, p: 1 });
+    assert!(file.open(Some("pw")).is_err());
+    file.kdf = Some(fast());
+    file.version = 99;
+    assert!(file.open(Some("pw")).is_err());
 }
 
 /// Golden vectors: pin fn-dsa 0.2.0's key/signature byte behavior
