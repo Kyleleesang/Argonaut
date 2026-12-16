@@ -205,7 +205,12 @@ Index selection: buyer-chosen uniform randomness is committed as the v1
 default — the buyer has no incentive to grind against themselves, and it
 removes the beacon dependency. Beacon-derived indices (D-spec epoch
 pattern) are reserved for adversarial-buyer contexts (e.g., third-party
-audits where the *sampler* might collude with the seller).
+audits where the *sampler* might collude with the seller). **Caveat
+(S-11):** the epoch beacon is the Substrate block hash a fixed delay
+before the epoch boundary, so the leader miner who produces that block
+knows the value before publishing and can grind it. It is not safe even
+for adversarial-buyer sampling unless the stakes are below what grinding
+costs; see the anti-catalog note in §7.
 
 Scope honesty (normative wording for all app docs): sampling proves
 **integrity** (bytes match the root) with the stated probability. It
@@ -787,8 +792,14 @@ and a client that stops paying (gate returns 402 after ≤1 unpaid stride).
   "file bytes never go on-chain" (§2); if it doesn't fit the control/data
   split it doesn't fit Argonaut.
 - **Randomness-critical apps** (lotteries, casino): chain randomness is
-  dev-grade (E spec §E.7); *blocked, not deferred* until a beacon
-  graduates (D's epoch beacon in production would reopen this).
+  dev-grade (E spec §E.7); *blocked, not deferred*. **D's storage epoch
+  beacon is not a candidate to graduate into general randomness:** it is a
+  block hash, a leader miner knows it before publishing, so it is
+  grindable (review S-11). It is tolerable only for its narrow job
+  (challenge selection, where evading one challenge is worth less than the
+  mining it forfeits, and even that rests on miners being paid, see D-3).
+  General randomness needs an unbiasable source (VDF or drand-style
+  beacon), which does not exist here.
 - **DRM claims:** Press/Relic/Bazaar sell payments + provenance +
   availability; never confidentiality or copy-protection the design
   doesn't have. This sentence is normative for every app's public docs.
