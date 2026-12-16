@@ -81,7 +81,7 @@ fn submit_proof_accepts_valid() {
             1,
             proof_for(&b)
         ));
-        assert!(crate::ProofRecord::<Test>::contains_key((DEAL, SHARD), 1));
+        assert!(crate::ProofRecord::<Test>::get((DEAL, SHARD)).contains(1));
         assert_eq!(proof_hooks(), vec![(DEAL, SHARD)]);
         System::assert_has_event(
             Event::ProofAccepted { deal_id: DEAL, shard_idx: SHARD, epoch: 1 }.into(),
@@ -263,14 +263,18 @@ fn on_initialize_snapshots_beacon() {
 fn on_deal_closed_prunes_records() {
     use argonaut_primitives_storage::interfaces::ProofPruner;
     new_test_ext().execute_with(|| {
-        crate::ProofRecord::<Test>::insert((DEAL, SHARD), 1u32, ());
-        crate::MissRecord::<Test>::insert((DEAL, SHARD), 2u32, ());
+        let mut proofs = crate::EpochBits::default();
+        proofs.insert(1);
+        crate::ProofRecord::<Test>::insert((DEAL, SHARD), proofs);
+        let mut miss = crate::EpochBits::default();
+        miss.insert(2);
+        crate::MissRecord::<Test>::insert((DEAL, SHARD), miss);
         let mut bits = crate::EpochBits::default();
         bits.insert(2);
         crate::Misses::<Test>::insert((DEAL, SHARD), bits);
         <StorageProofs as ProofPruner>::on_deal_closed(DEAL, 1);
-        assert!(!crate::ProofRecord::<Test>::contains_key((DEAL, SHARD), 1));
-        assert!(!crate::MissRecord::<Test>::contains_key((DEAL, SHARD), 2));
+        assert!(!crate::ProofRecord::<Test>::contains_key((DEAL, SHARD)));
+        assert!(!crate::MissRecord::<Test>::contains_key((DEAL, SHARD)));
         assert!(!crate::Misses::<Test>::contains_key((DEAL, SHARD)));
     });
 }
@@ -360,4 +364,27 @@ fn epoch_bits_ring_behaviour() {
     assert!(b.insert(100)); // shifts everything out of the 64-epoch span
     assert!(!b.contains(10));
     assert!(!b.insert(10)); // too old to record
+}
+
+#[test]
+fn proof_record_stays_one_bounded_entry_over_a_long_deal() {
+    new_test_ext().execute_with(|| {
+        set_ctx(ctx(1_000_000));
+        for e in 1u32..=150 {
+            let b = beacon((e % 250) as u8);
+            crate::Beacons::<Test>::insert(e, b);
+            go_to_epoch(e);
+            assert_ok!(StorageProofs::submit_proof(
+                RuntimeOrigin::signed(PROVIDER),
+                DEAL,
+                SHARD,
+                e,
+                proof_for(&b)
+            ));
+        }
+        // One map entry, no matter how many epochs were proven.
+        assert_eq!(crate::ProofRecord::<Test>::iter().count(), 1);
+        let bits = crate::ProofRecord::<Test>::get((DEAL, SHARD));
+        assert!(bits.contains(150) && bits.contains(100) && !bits.contains(50));
+    });
 }

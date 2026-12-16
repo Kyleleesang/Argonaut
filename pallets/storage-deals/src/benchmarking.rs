@@ -4,7 +4,10 @@
 use super::*;
 use argonaut_primitives_storage::{DealParams, ShardSpec};
 use frame_benchmarking::v2::*;
-use frame_support::{traits::Currency, BoundedVec};
+use frame_support::{
+    traits::{Currency, Get},
+    BoundedVec,
+};
 use frame_system::RawOrigin;
 use sp_std::vec;
 
@@ -27,7 +30,7 @@ mod benchmarks {
             k: 1,
             n: 2,
             duration_epochs: 1,
-            price_per_shard_epoch: 1u32.into(),
+            price_per_shard_epoch: T::MinPricePerShardEpoch::get().max(1u32.into()),
             challenge_rate_ppm: 0,
         };
 

@@ -116,30 +116,20 @@ pub mod pallet {
     #[pallet::getter(fn beacon_of)]
     pub type Beacons<T: Config> = StorageMap<_, Twox64Concat, EpochIndex, [u8; 32], OptionQuery>;
 
-    /// Proofs accepted, per `(deal, shard)` per epoch. A scalar last-proven-epoch
-    /// would mask a gap (prove `e+1`, miss `e`), so we record each epoch.
+    /// Proofs accepted, per `(deal, shard)`, as a ring bitmap of the most recent
+    /// [`EPOCH_BITS_SPAN`] epochs: one fixed-size entry per shard regardless of deal
+    /// length (a scalar last-proven-epoch would mask a gap, an unbounded per-epoch
+    /// map made pruning unbounded). Only epochs within the proof/report windows are
+    /// ever queried, and those are far younger than the span.
     #[pallet::storage]
-    pub type ProofRecord<T: Config> = StorageDoubleMap<
-        _,
-        Blake2_128Concat,
-        (DealId, ShardIndex),
-        Twox64Concat,
-        EpochIndex,
-        (),
-        OptionQuery,
-    >;
+    pub type ProofRecord<T: Config> =
+        StorageMap<_, Blake2_128Concat, (DealId, ShardIndex), EpochBits, ValueQuery>;
 
-    /// Successful miss reports (prevents double-slashing the same miss).
+    /// Successful miss reports (prevents double-slashing the same miss); same ring
+    /// bitmap layout as [`ProofRecord`].
     #[pallet::storage]
-    pub type MissRecord<T: Config> = StorageDoubleMap<
-        _,
-        Blake2_128Concat,
-        (DealId, ShardIndex),
-        Twox64Concat,
-        EpochIndex,
-        (),
-        OptionQuery,
-    >;
+    pub type MissRecord<T: Config> =
+        StorageMap<_, Blake2_128Concat, (DealId, ShardIndex), EpochBits, ValueQuery>;
 
     /// Misses charged to the *current* provider of `(deal, shard)`, as a ring
     /// bitmap of epochs. Counted over a sliding window (a proof never resets it);
@@ -241,7 +231,7 @@ pub mod pallet {
                 Error::<T>::NotSelected
             );
             ensure!(
-                !ProofRecord::<T>::contains_key((deal_id, shard_idx), epoch),
+                !ProofRecord::<T>::get((deal_id, shard_idx)).contains(epoch),
                 Error::<T>::AlreadyProven
             );
             let chunk = challenged_chunk(&beacon, deal_id, shard_idx, ctx.shard_size);
@@ -250,7 +240,9 @@ pub mod pallet {
                 Error::<T>::BadProof
             );
 
-            ProofRecord::<T>::insert((deal_id, shard_idx), epoch, ());
+            ProofRecord::<T>::mutate((deal_id, shard_idx), |bits| {
+                bits.insert(epoch);
+            });
             // Lets storage-deals vest a repair bounty to a repair provider.
             T::Deals::on_proof_accepted(deal_id, shard_idx);
             Self::deposit_event(Event::ProofAccepted { deal_id, shard_idx, epoch });
@@ -292,7 +284,9 @@ pub mod pallet {
             ensure!(reporter != ctx.provider, Error::<T>::SelfReport);
             let current = Self::epoch_now();
 
-            MissRecord::<T>::insert((deal_id, shard_idx), epoch, ());
+            MissRecord::<T>::mutate((deal_id, shard_idx), |bits| {
+                bits.insert(epoch);
+            });
             let provider = ctx.provider.clone();
 
             // Proportional slash: that epoch's price (forfeited vesting) plus a
@@ -341,8 +335,11 @@ pub mod pallet {
             ensure!(epoch > ctx.activated_epoch, Error::<T>::BeforeActivation);
             ensure!(epoch <= ctx.end_epoch, Error::<T>::AfterEnd);
             ensure!(current >= epoch.saturating_add(2), Error::<T>::TooEarly);
+            // The ring bitmaps remember `EPOCH_BITS_SPAN` epochs, so the effective
+            // report window can never exceed that.
+            let report_window = T::ReportWindowEpochs::get().min(EPOCH_BITS_SPAN - 1);
             ensure!(
-                epoch >= current.saturating_sub(T::ReportWindowEpochs::get()),
+                epoch >= current.saturating_sub(report_window),
                 Error::<T>::ReportWindowClosed
             );
             let beacon = Beacons::<T>::get(epoch).ok_or(Error::<T>::BeaconUnavailable)?;
@@ -351,11 +348,11 @@ pub mod pallet {
                 Error::<T>::NotSelected
             );
             ensure!(
-                !ProofRecord::<T>::contains_key((deal_id, shard_idx), epoch),
+                !ProofRecord::<T>::get((deal_id, shard_idx)).contains(epoch),
                 Error::<T>::WasProven
             );
             ensure!(
-                !MissRecord::<T>::contains_key((deal_id, shard_idx), epoch),
+                !MissRecord::<T>::get((deal_id, shard_idx)).contains(epoch),
                 Error::<T>::AlreadyReported
             );
             Ok(ctx)
@@ -393,12 +390,12 @@ pub mod pallet {
         }
     }
 
-    // ── ProofPruner (consumed by storage-deals::close_deal) ─────────────────
+    // ── ProofPruner (consumed by storage-deals close_deal / terminate) ──────
     impl<T: Config> ProofPruner for Pallet<T> {
         fn on_deal_closed(deal: DealId, n: ShardIndex) {
             for idx in 0..n {
-                let _ = ProofRecord::<T>::clear_prefix((deal, idx), u32::MAX, None);
-                let _ = MissRecord::<T>::clear_prefix((deal, idx), u32::MAX, None);
+                ProofRecord::<T>::remove((deal, idx));
+                MissRecord::<T>::remove((deal, idx));
                 Misses::<T>::remove((deal, idx));
             }
         }

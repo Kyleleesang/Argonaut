@@ -86,10 +86,18 @@ pub mod pallet {
         /// proofs (`pot / M` per proof), not all at once on activation.
         #[pallet::constant]
         type RepairBountyProofs: Get<u32>;
+        /// Minimum `price_per_shard_epoch` (must be non-zero): slashes and the
+        /// storage footprint of a deal scale with price, so zero-price deals are
+        /// free spam.
+        #[pallet::constant]
+        type MinPricePerShardEpoch: Get<BalanceOf<Self>>;
     }
 
     #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Clone, PartialEq, Eq, Debug)]
     pub enum DealState {
+        // `Expired` and `Cancelled` are terminal: such deals are deleted from
+        // `Deals` (the events are the record), so they are never stored. The
+        // variants stay to keep SCALE indices stable.
         Listed,
         Assigning,
         Active,
@@ -253,6 +261,8 @@ pub mod pallet {
         ProviderBarred,
         /// Accept bond could not be reserved.
         InsufficientBond,
+        /// `price_per_shard_epoch` below `MinPricePerShardEpoch` (or zero).
+        PriceTooLow,
     }
 
     #[pallet::call]
@@ -266,6 +276,11 @@ pub mod pallet {
             ensure!(params.k >= 1 && params.k < n, Error::<T>::BadParams);
             ensure!(params.shards.len() == n as usize, Error::<T>::BadParams);
             ensure!(params.duration_epochs > 0, Error::<T>::BadParams);
+            ensure!(
+                !params.price_per_shard_epoch.is_zero()
+                    && params.price_per_shard_epoch >= T::MinPricePerShardEpoch::get(),
+                Error::<T>::PriceTooLow
+            );
             ensure!(params.challenge_rate_ppm <= 1_000_000, Error::<T>::BadParams);
             for s in params.shards.iter() {
                 ensure!(s.size > 0 && s.size % CHUNK_SIZE as u64 == 0, Error::<T>::BadParams);
@@ -562,7 +577,7 @@ pub mod pallet {
         #[pallet::weight(Weight::from_parts(10_000, 0))]
         pub fn cancel_deal(origin: OriginFor<T>, deal_id: DealId) -> DispatchResult {
             let who = ensure_signed(origin)?;
-            let mut deal = Deals::<T>::get(deal_id).ok_or(Error::<T>::DealNotFound)?;
+            let deal = Deals::<T>::get(deal_id).ok_or(Error::<T>::DealNotFound)?;
             ensure!(deal.client == who, Error::<T>::NotClient);
             ensure!(
                 matches!(deal.state, DealState::Listed | DealState::Assigning),
@@ -571,9 +586,8 @@ pub mod pallet {
             let per = Self::per_shard_escrow(&deal.params)?;
             Self::release_assignments(deal_id, per, &deal.client, false);
             T::Currency::unreserve(&deal.client, deal.escrow_remaining);
-            deal.escrow_remaining = Zero::zero();
-            deal.state = DealState::Cancelled;
-            Deals::<T>::insert(deal_id, deal);
+            // Terminal deals are deleted, not kept (S-7); the event is the record.
+            Deals::<T>::remove(deal_id);
             Self::deposit_event(Event::DealCancelled { deal_id });
             Ok(())
         }
@@ -587,7 +601,7 @@ pub mod pallet {
         #[pallet::weight(Weight::from_parts(10_000, 0))]
         pub fn abandon_deal(origin: OriginFor<T>, deal_id: DealId) -> DispatchResult {
             ensure_signed(origin)?;
-            let mut deal = Deals::<T>::get(deal_id).ok_or(Error::<T>::DealNotFound)?;
+            let deal = Deals::<T>::get(deal_id).ok_or(Error::<T>::DealNotFound)?;
             ensure!(
                 matches!(deal.state, DealState::Listed | DealState::Assigning),
                 Error::<T>::WrongState
@@ -602,9 +616,7 @@ pub mod pallet {
             let per = Self::per_shard_escrow(&deal.params)?;
             Self::release_assignments(deal_id, per, &deal.client, true);
             T::Currency::unreserve(&deal.client, deal.escrow_remaining);
-            deal.escrow_remaining = Zero::zero();
-            deal.state = DealState::Cancelled;
-            Deals::<T>::insert(deal_id, deal);
+            Deals::<T>::remove(deal_id);
             Self::deposit_event(Event::DealAbandoned { deal_id });
             Ok(())
         }
@@ -656,9 +668,10 @@ pub mod pallet {
             }
             Self::clear_deal_indexes(deal_id);
             T::Currency::unreserve(&deal.client, deal.escrow_remaining);
-            deal.escrow_remaining = Zero::zero();
-            deal.state = DealState::Cancelled;
-            Deals::<T>::insert(deal_id, deal);
+            let n = deal.params.n as u16;
+            Deals::<T>::remove(deal_id);
+            // Proof/miss records of a terminated deal would otherwise leak forever.
+            T::Proofs::on_deal_closed(deal_id, n);
             Self::deposit_event(Event::DealTerminated { deal_id });
             Ok(())
         }
@@ -692,9 +705,7 @@ pub mod pallet {
             Self::refund_bounties(deal_id, &mut deal);
             Self::release_assignments(deal_id, per, &deal.client, false);
             T::Currency::unreserve(&deal.client, deal.escrow_remaining);
-            deal.escrow_remaining = Zero::zero();
-            deal.state = DealState::Expired;
-            Deals::<T>::insert(deal_id, deal);
+            Deals::<T>::remove(deal_id);
             T::Proofs::on_deal_closed(deal_id, n);
             Self::deposit_event(Event::DealClosed { deal_id });
             Ok(())

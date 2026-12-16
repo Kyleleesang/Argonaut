@@ -161,7 +161,9 @@ fn full_lifecycle_activate_claim_close() {
         // Close after the grace window (end 6 + grace 8 = 14 → epoch 15).
         go_to_epoch(15);
         assert_ok!(StorageDeals::close_deal(RuntimeOrigin::signed(CLIENT), 0));
-        assert_eq!(StorageDeals::deals(0).unwrap().state, DealState::Expired);
+        // Terminal deals are deleted, not kept.
+        assert!(StorageDeals::deals(0).is_none());
+        assert_eq!(pruned(), vec![(0, 3)]);
         // Escrow fully released (client got its unspent escrow back).
         assert_eq!(Balances::reserved_balance(CLIENT), 0);
     });
@@ -232,7 +234,7 @@ fn cancel_deal_refunds_and_releases() {
         assert_eq!(ProviderRegistry::stake_locked(1), 500);
 
         assert_ok!(StorageDeals::cancel_deal(RuntimeOrigin::signed(CLIENT), 0));
-        assert_eq!(StorageDeals::deals(0).unwrap().state, DealState::Cancelled);
+        assert!(StorageDeals::deals(0).is_none());
         assert_eq!(Balances::reserved_balance(CLIENT), 0);
         assert_eq!(ProviderRegistry::stake_locked(1), 0); // assignment released
     });
@@ -520,7 +522,7 @@ fn abandon_deal_requires_both_timeouts_then_refunds() {
         );
         go_to_epoch(8);
         assert_ok!(StorageDeals::abandon_deal(RuntimeOrigin::signed(9), 0));
-        assert_eq!(StorageDeals::deals(0).unwrap().state, DealState::Cancelled);
+        assert!(StorageDeals::deals(0).is_none());
         assert_eq!(Balances::reserved_balance(CLIENT), 0);
         // Escrow refunded + the squatter's bond.
         assert_eq!(Balances::free_balance(CLIENT), client_free + 1_500 + 50);
@@ -550,5 +552,46 @@ fn abandon_rejected_for_active_deal() {
             StorageDeals::abandon_deal(RuntimeOrigin::signed(9), 0),
             Error::<Test>::WrongState
         );
+    });
+}
+
+// ── S-7: minimum price, terminal-record deletion, prune on terminate ─────────
+
+#[test]
+fn create_deal_rejects_zero_price() {
+    new_test_ext().execute_with(|| {
+        Balances::make_free_balance_be(&CLIENT, 10_000);
+        assert_noop!(
+            StorageDeals::create_deal(RuntimeOrigin::signed(CLIENT), make_params(2, 3, 0, 5)),
+            Error::<Test>::PriceTooLow
+        );
+    });
+}
+
+#[test]
+fn terminate_pays_refunds_deletes_and_prunes() {
+    new_test_ext().execute_with(|| {
+        Balances::make_free_balance_be(&CLIENT, 100_000);
+        for p in 1..=3u64 {
+            register_provider(p, 2_000);
+        }
+        assert_ok!(StorageDeals::create_deal(RuntimeOrigin::signed(CLIENT), make_params(2, 3, 100, 5)));
+        for (p, idx) in [(1u64, 0u16), (2, 1), (3, 2)] {
+            assert_ok!(StorageDeals::accept_shard(RuntimeOrigin::signed(p), 0, idx));
+        }
+        go_to_epoch(1);
+        activate(1, 0, 0, 0);
+        activate(2, 0, 1, 0);
+        activate(3, 0, 2, 0);
+        go_to_epoch(3);
+        let p1 = Balances::free_balance(1);
+        assert_ok!(StorageDeals::terminate(RuntimeOrigin::signed(CLIENT), 0));
+        // Each shard: 1 vested epoch (100) + 2-epoch cancel fee (200).
+        assert_eq!(Balances::free_balance(1), p1 + 300);
+        assert_eq!(Balances::reserved_balance(CLIENT), 0);
+        assert!(StorageDeals::deals(0).is_none());
+        assert!(StorageDeals::assignment(0, 0).is_none());
+        assert_eq!(pruned(), vec![(0, 3)]);
+        assert_eq!(ProviderRegistry::stake_locked(1), 0);
     });
 }

@@ -238,6 +238,8 @@ parameter_types! {
         pallet_storage_deals::parameters::ACTIVATION_TIMEOUT_EPOCHS;
     pub const CloseGraceEpochs: u32 = pallet_storage_deals::parameters::CLOSE_GRACE_EPOCHS;
     pub const CancelFeeEpochs: u32 = pallet_storage_deals::parameters::CANCEL_FEE_EPOCHS;
+    pub const StorageMinPrice: Balance =
+        pallet_storage_deals::parameters::MIN_PRICE_PER_SHARD_EPOCH;
     pub const StorageRepairBountyProofs: u32 =
         pallet_storage_deals::parameters::REPAIR_BOUNTY_PROOFS;
     pub const StorageAcceptBond: Balance =
@@ -287,6 +289,7 @@ impl pallet_storage_deals::Config for Runtime {
     type CancelFeeEpochs = CancelFeeEpochs;
     type AcceptBond = StorageAcceptBond;
     type RepairBountyProofs = StorageRepairBountyProofs;
+    type MinPricePerShardEpoch = StorageMinPrice;
 }
 
 impl pallet_storage_proofs::Config for Runtime {
