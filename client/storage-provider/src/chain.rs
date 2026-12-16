@@ -6,7 +6,7 @@
 
 use argonaut_chain_client::extrinsic::SignMode;
 use argonaut_chain_client::channels::ChannelInfo;
-use argonaut_chain_client::keys::{double_map_key, map_key, Hasher};
+use argonaut_chain_client::keys::{double_map_key, map_key, storage_prefix, Hasher};
 use argonaut_chain_client::{ChainClient, ClientError};
 use argonaut_primitives_falcon::{FalconPublic, FalconSignature};
 use argonaut_primitives_storage::{BlobRoot, ChannelId, DealId, EpochIndex, ShardIndex, Voucher};
@@ -195,6 +195,17 @@ impl ChainHandle {
             &epoch,
         );
         Ok(self.c().await.read_storage::<()>(&key).await?.is_some())
+    }
+
+    /// One page of raw `StorageDeals::ShardAssignments` keys after
+    /// `start_after` (decode with `watchtower::parse_assignment_key`).
+    pub async fn assignment_keys(
+        &self,
+        start_after: Option<&[u8]>,
+        count: u32,
+    ) -> Result<Vec<Vec<u8>>, ClientError> {
+        let prefix = storage_prefix("StorageDeals", "ShardAssignments");
+        self.c().await.storage_keys_paged(&prefix, count, start_after).await
     }
 
     /// `true` iff a miss for `(deal, shard, epoch)` was already reported.

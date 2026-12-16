@@ -20,6 +20,7 @@ use argonaut_storage_provider::chain::ChainHandle;
 use argonaut_storage_provider::channel_auth::ChainChannelAuthority;
 use argonaut_storage_provider::settler::Settler;
 use argonaut_storage_provider::vouchers::VoucherStore;
+use argonaut_storage_provider::watchtower::Watchtower;
 use argonaut_storage_provider::protocol::{
     RetrievalHandler, ShardAuthority, ShardPushHandler, RETRIEVAL_ALPN, SHARD_PUSH_ALPN,
 };
@@ -48,6 +49,27 @@ enum Command {
     /// Run the long-lived daemon: register if needed, serve shard-push +
     /// retrieval, answer challenges forever.
     Run(RunArgs),
+    /// Run only the watchtower (S-2): scan assignments and call the
+    /// permissionless `report_missed` for provable missed proofs, earning the
+    /// reporter's half of the slash. Needs a funded, Falcon-keyed account for
+    /// fees; holds no shards.
+    Watchtower {
+        #[arg(long)]
+        keystore: PathBuf,
+        /// DEPRECATED (visible in `ps`): use --passphrase-file or ARGONAUT_PASSPHRASE.
+        #[arg(long, hide = true)]
+        passphrase: Option<String>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        #[arg(long, default_value = "ws://127.0.0.1:9944")]
+        rpc_url: String,
+        #[arg(long, default_value_t = 100)]
+        epoch_duration_blocks: u64,
+        #[arg(long, default_value_t = pallet_storage_proofs::parameters::REPORT_WINDOW_EPOCHS)]
+        report_window_epochs: u32,
+        #[arg(long, default_value_t = 12)]
+        poll_interval_secs: u64,
+    },
     /// One-shot: submit `accept_shard(deal_id, shard_idx)` and exit. D3's
     /// daemon deliberately doesn't auto-bid on deals (see the module doc),
     /// so a provider operator (a human, or a future bidding policy this
@@ -190,6 +212,33 @@ async fn main() -> anyhow::Result<()> {
     env_logger::init();
     match Cli::parse().cmd {
         Command::Run(args) => run(args).await,
+        Command::Watchtower {
+            keystore,
+            passphrase,
+            passphrase_file,
+            rpc_url,
+            epoch_duration_blocks,
+            report_window_epochs,
+            poll_interval_secs,
+        } => {
+            let passphrase = load_passphrase(passphrase_file.as_deref(), passphrase.as_deref())?;
+            let json = std::fs::read_to_string(&keystore)?;
+            let ks: FalconKeystoreFile = serde_json::from_str(&json)?;
+            let signing_key = ks.open(passphrase.as_deref()).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let tower = Watchtower {
+                chain: Arc::new(ChainHandle::connect(&rpc_url).await?),
+                reporter_account: AccountId::from(argonaut_signer_core::account_id(&ks.public_key)),
+                signing_key,
+                reporter_pk: ks.public_key.clone(),
+                epoch_duration_blocks,
+                report_window_epochs,
+                poll_interval: Duration::from_secs(poll_interval_secs),
+                resubmit_after: 30,
+            };
+            log::info!("watchtower running");
+            tower.run_forever().await;
+            Ok(())
+        }
         Command::AcceptShard { keystore, passphrase, passphrase_file, rpc_url, deal_id, shard_idx } => {
             let passphrase = load_passphrase(passphrase_file.as_deref(), passphrase.as_deref())?;
             accept_shard_once(keystore, passphrase, rpc_url, deal_id, shard_idx).await
