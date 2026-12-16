@@ -7,6 +7,7 @@ use argonaut_prism_miner::{build_template, PrismMiner};
 use argonaut_prism_network::wire::{blocks_protocol_config, sync_protocol_config, PrismNetworkWorker};
 use argonaut_runtime::{self, opaque::Block, RuntimeApi};
 use parity_scale_codec::Encode;
+use rand_core::{OsRng, RngCore};
 use sc_client_api::Backend;
 use sc_consensus::import_queue::{BasicQueue, BoxBlockImport};
 use sc_service::{error::Error as ServiceError, Configuration, TaskManager};
@@ -431,7 +432,9 @@ pub fn new_full<N: sc_network::NetworkBackend<Block, <Block as sp_runtime::trait
         // which `PrismNetworkWorker::run` (spawned above) picks up, inserts
         // into `prism_chain`, and gossips to peers.
         let prism_miner = Arc::new(PrismMiner::new(prism_params.clone()));
-        prism_miner.clone().spawn_mining_thread(0, move |block| {
+        // N-10: random starting nonce per miner (the argument seeds the
+        // nonce), so miners don't all grind the same 0,1,2,... sequence.
+        prism_miner.clone().spawn_mining_thread(OsRng.next_u64(), move |block| {
             let _ = prism_mined_tx.unbounded_send(block);
         });
 
@@ -445,7 +448,10 @@ pub fn new_full<N: sc_network::NetworkBackend<Block, <Block as sp_runtime::trait
         // format because they're the same bytes, just round-tripped).
         let mempool_pool = transaction_pool.clone();
         std::thread::spawn(move || {
-            let mut queue: u64 = 0;
+            // N-10: random starting queue (paper §4.4 intends randomized
+            // queues); rotation then proceeds from that offset, so miners are
+            // no longer phase-correlated.
+            let mut queue: u64 = OsRng.next_u64() % 8;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let mempool: Vec<Vec<u8>> =
