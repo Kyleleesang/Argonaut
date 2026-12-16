@@ -45,8 +45,13 @@ The bridge imports every Substrate block `finalized: true`; the chain has
 no fork-choice ambiguity at the Substrate layer. Two consequences apps
 build on:
 
-1. **UX:** confirmation is a single deterministic event. Point-of-sale and
-   machine-to-machine flows never model "confirmed-but-revertible".
+1. **UX:** confirmation is a single deterministic event. Flows never model
+   "confirmed-but-revertible". (This is a statement about *finality*, not
+   *latency*: with the current equal 1/(m+2) block-type split, the review
+   puts confirmation at roughly 19 minutes and throughput near 0.35 tx/s
+   (DESIGN_REVIEW_2026-09 D-6). Point-of-sale-style flows are therefore
+   **not supported by today's parameters**; they depend on re-tuning the
+   split and on measuring on a multi-machine testnet.)
 2. **Engineering (underrated):** every off-chain component in this catalog
    — daemons, monitors, indexers — processes chain events with a **plain
    monotone block cursor and zero rollback logic**. On a reorging chain,
@@ -59,10 +64,14 @@ produced one per confirmed Prism leader level, whose arrival times vary
 with mining. **Design rule for all apps: durations and deadlines are
 expressed in `pallet_timestamp` time, never block counts** (§3.6).
 
-Throughput: Prism's evaluation (Bagaria et al.) demonstrates ~70k tx/s
-class ordering; Argonaut devnet numbers are TBD and must never be quoted
-until measured (house rule). Apps here are designed to be *correct* at any
-throughput and merely *nicer* at high throughput.
+Throughput: ~~Prism's evaluation (Bagaria et al.) demonstrates ~70k tx/s
+class ordering~~ **struck (D-6):** that figure is the paper's, under
+parameters Argonaut does not use (tx blocks dominant); Argonaut's current
+equal 1/(m+2) split gives ~0.35 tx/s and ~19 min confirmation by the
+review's estimate. No Argonaut throughput or latency number may be quoted
+until measured on a multi-machine testnet (house rule). Apps here are
+designed to be *correct* at any throughput and merely *nicer* at high
+throughput.
 
 ### PQ3 — Native verifiable storage with paid retrieval
 
@@ -484,7 +493,7 @@ media, model weights. Readers pay through payment channels; providers
 serve only against fresh vouchers; no subscription intermediary.
 
 **Why Argonaut:** this is the app the retrieval gate was designed for
-(guide §9.0). PQ3 end to end, PQ2 for instant-final payment UX.
+(guide §9.0). PQ3 end to end, PQ2 for no-reorg payment finality (not low latency; see PQ2 and D-6).
 
 #### 4.3.1 The two-leg revenue design (and why not revenue-split)
 
