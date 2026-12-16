@@ -250,8 +250,15 @@ parameter_types! {
         pallet_storage_proofs::parameters::MISSED_PROOF_SLASH_ED_MULTIPLE * EXISTENTIAL_DEPOSIT;
     pub const StorageFaultSlash: Balance =
         pallet_storage_proofs::parameters::FAULT_SLASH_ED_MULTIPLE * EXISTENTIAL_DEPOSIT;
-    pub const StorageMaxConsecutiveMisses: u8 =
-        pallet_storage_proofs::parameters::MAX_CONSECUTIVE_MISSES;
+    pub const StorageMaxMissesInWindow: u8 =
+        pallet_storage_proofs::parameters::MAX_MISSES_IN_WINDOW;
+    pub const StorageMissWindow: u32 = pallet_storage_proofs::parameters::MISS_WINDOW_EPOCHS;
+    pub const StorageMissEscrowShare: Perbill =
+        Perbill::from_percent(pallet_storage_proofs::parameters::MISS_ESCROW_SHARE_PERCENT);
+    pub const StorageReporterShare: Perbill =
+        Perbill::from_percent(pallet_storage_proofs::parameters::REPORTER_SHARE_PERCENT);
+    pub const StorageFaultEscrowMultiple: u32 =
+        pallet_storage_proofs::parameters::FAULT_SLASH_ESCROW_MULTIPLE;
     pub const ChannelMinDeposit: Balance =
         pallet_payment_channels::parameters::MIN_DEPOSIT_ED_MULTIPLE * EXISTENTIAL_DEPOSIT;
 }
@@ -287,7 +294,11 @@ impl pallet_storage_proofs::Config for Runtime {
     type ReportWindowEpochs = StorageReportWindow;
     type MissedProofSlash = StorageMissedProofSlash;
     type FaultSlash = StorageFaultSlash;
-    type MaxConsecutiveMisses = StorageMaxConsecutiveMisses;
+    type MissEscrowShare = StorageMissEscrowShare;
+    type ReporterShare = StorageReporterShare;
+    type FaultSlashEscrowMultiple = StorageFaultEscrowMultiple;
+    type MissWindowEpochs = StorageMissWindow;
+    type MaxMissesInWindow = StorageMaxMissesInWindow;
 }
 
 impl pallet_payment_channels::Config for Runtime {

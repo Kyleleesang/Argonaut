@@ -9,9 +9,13 @@
 //! runtime cannot read).
 //!
 //! Providers `submit_proof` for challenged shard-epochs; anyone may
-//! `report_missed` a lapsed challenge, slashing the provider (50/50 to reporter
-//! and client) and, after `MaxConsecutiveMisses`, escalating the shard to
-//! `Faulted` via the `DealFaultHandler` callback into `storage-deals`.
+//! `report_missed` a lapsed challenge. Slashes are proportional to the assignment:
+//! a miss costs the provider that epoch's price (to the client) plus a share of
+//! the assignment's escrow (mostly to the client, a small cut to the reporter);
+//! `MaxMissesInWindow` misses inside a sliding `MissWindowEpochs` window (a
+//! passing proof does NOT reset the count) escalate the shard to `Faulted` via the
+//! `DealFaultHandler` callback into `storage-deals`, slashing a multiple of the
+//! assignment's escrow share into the deal's repair pot.
 //!
 //! All work is O(1): the beacon snapshot is the only `on_initialize` write and
 //! it touches a constant number of storage items (D.1 rule 2).
@@ -28,18 +32,25 @@ mod tests;
 
 pub mod parameters;
 
+mod epoch_bits;
+pub use epoch_bits::{EpochBits, EPOCH_BITS_SPAN};
+
 #[frame_support::pallet]
 pub mod pallet {
     use argonaut_primitives_storage::{
         bao_proof, challenged_chunk,
         interfaces::{
-            DealFaultHandler, DealInspector, EpochProvider, ProofPruner, ProviderInterface,
+            DealFaultHandler, DealInspector, EpochProvider, ProofContext, ProofPruner,
+            ProviderInterface,
         },
         is_selected, DealId, EpochIndex, ShardIndex, MAX_PROOF_BYTES,
     };
     use frame_support::{pallet_prelude::*, traits::Currency};
     use frame_system::pallet_prelude::*;
-    use sp_runtime::traits::{Saturating, UniqueSaturatedInto, Zero};
+    use sp_runtime::{
+        traits::{Saturating, UniqueSaturatedInto, Zero},
+        Perbill,
+    };
 
     pub type BalanceOf<T> =
         <<T as Config>::Currency as Currency<<T as frame_system::Config>::AccountId>>::Balance;
@@ -60,7 +71,7 @@ pub mod pallet {
         type RuntimeEvent: From<Event<Self>> + IsType<<Self as frame_system::Config>::RuntimeEvent>;
         type Currency: Currency<Self::AccountId>;
         /// Deal read side + fault callback (`pallet-storage-deals`).
-        type Deals: DealInspector<Self::AccountId>
+        type Deals: DealInspector<Self::AccountId, BalanceOf<Self>>
             + DealFaultHandler<Self::AccountId, BalanceOf<Self>>;
         /// Provider slashing/fault accounting (`pallet-provider-registry`).
         type Providers: ProviderInterface<Self::AccountId, BalanceOf<Self>>;
@@ -72,12 +83,32 @@ pub mod pallet {
         type BeaconRetention: Get<EpochIndex>;
         #[pallet::constant]
         type ReportWindowEpochs: Get<EpochIndex>;
+        /// Minimum total slash for one reported miss (floor under the proportional
+        /// amount, so a tiny-price deal still has a non-trivial penalty).
         #[pallet::constant]
         type MissedProofSlash: Get<BalanceOf<Self>>;
+        /// Minimum slash on fault escalation (floor under the proportional amount).
         #[pallet::constant]
         type FaultSlash: Get<BalanceOf<Self>>;
+        /// Share of the assignment's escrow slashed per reported miss, on top of
+        /// that epoch's price.
         #[pallet::constant]
-        type MaxConsecutiveMisses: Get<u8>;
+        type MissEscrowShare: Get<Perbill>;
+        /// Share of the escrow-proportional part of a miss slash paid to the
+        /// reporter; the rest (and the whole price part) goes to the client.
+        #[pallet::constant]
+        type ReporterShare: Get<Perbill>;
+        /// Fault escalation slashes `FaultSlashEscrowMultiple × escrow_per_shard`
+        /// (the assignment's `StakeLocked` share) into the deal's repair pot.
+        #[pallet::constant]
+        type FaultSlashEscrowMultiple: Get<u32>;
+        /// Sliding window (in epochs, clamped to `1..=EPOCH_BITS_SPAN`) over which
+        /// misses are counted.
+        #[pallet::constant]
+        type MissWindowEpochs: Get<EpochIndex>;
+        /// Misses within the window that escalate a shard to `Faulted`.
+        #[pallet::constant]
+        type MaxMissesInWindow: Get<u8>;
     }
 
     /// Epoch-snapshotted challenge beacons (D.6.1). Pruned to `BeaconRetention`.
@@ -110,11 +141,12 @@ pub mod pallet {
         OptionQuery,
     >;
 
-    /// Consecutive-miss counter per `(deal, shard)`; reset by a successful proof.
+    /// Misses charged to the *current* provider of `(deal, shard)`, as a ring
+    /// bitmap of epochs. Counted over a sliding window (a proof never resets it);
+    /// cleared on fault escalation so a repair provider starts clean.
     #[pallet::storage]
-    #[pallet::getter(fn misses)]
     pub type Misses<T: Config> =
-        StorageMap<_, Blake2_128Concat, (DealId, ShardIndex), u8, ValueQuery>;
+        StorageMap<_, Blake2_128Concat, (DealId, ShardIndex), EpochBits, ValueQuery>;
 
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -144,6 +176,8 @@ pub mod pallet {
         TooEarly,
         /// Report past the retained report window.
         ReportWindowClosed,
+        /// The epoch is not after the assignment's activation epoch.
+        BeforeActivation,
         /// The shard-epoch was actually proven — nothing to report.
         WasProven,
         AlreadyReported,
@@ -215,13 +249,30 @@ pub mod pallet {
             );
 
             ProofRecord::<T>::insert((deal_id, shard_idx), epoch, ());
-            Misses::<T>::remove((deal_id, shard_idx)); // reset consecutive misses
             Self::deposit_event(Event::ProofAccepted { deal_id, shard_idx, epoch });
             Ok(())
         }
 
         /// Report a missed challenge (D.6.4). Permissionless, no bond; an invalid
         /// report fails synchronously and costs only fees (deviation D.13.4).
+        ///
+        /// # Call semantics (what a watchtower may rely on)
+        /// A report for `(deal_id, shard_idx, epoch)` succeeds iff ALL hold:
+        /// - the shard is currently `Activated` in a chargeable deal
+        ///   (`NotActivated` otherwise, including after it was faulted/closed);
+        /// - `activated_epoch < epoch <= end_epoch` (a provider is never charged
+        ///   for epochs before it started serving: `BeforeActivation`/`AfterEnd`);
+        /// - `epoch + 2 <= current <= epoch + ReportWindowEpochs`
+        ///   (`TooEarly` / `ReportWindowClosed`): the proof deadline is the end of
+        ///   epoch `epoch + 1`, and a miss can only be reported inside the window;
+        /// - the shard was selected for `epoch` (`NotSelected`), no proof was
+        ///   recorded (`WasProven`), and it was not already reported
+        ///   (`AlreadyReported`: each miss is slashed at most once).
+        ///
+        /// Failed calls are no-ops, so polling every `(deal, shard, epoch)` is safe
+        /// and idempotent. `Pallet::is_reportable` evaluates the same checks as a
+        /// read-only query. The reporter keeps `ReporterShare` of the
+        /// escrow-proportional slash; the rest compensates the client.
         #[pallet::call_index(1)]
         #[pallet::weight(Weight::from_parts(10_000, 0))]
         pub fn report_missed(
@@ -231,9 +282,56 @@ pub mod pallet {
             epoch: EpochIndex,
         ) -> DispatchResult {
             let reporter = ensure_signed(origin)?;
+            let ctx = Self::check_reportable(deal_id, shard_idx, epoch)?;
+            let current = Self::epoch_now();
+
+            MissRecord::<T>::insert((deal_id, shard_idx), epoch, ());
+            let provider = ctx.provider.clone();
+
+            // Proportional slash: that epoch's price (forfeited vesting) plus a
+            // share of the assignment's escrow, never below the configured floor.
+            let price = ctx.price_per_shard_epoch;
+            let escrow_part = T::MissEscrowShare::get() * ctx.escrow_per_shard;
+            let total = price.saturating_add(escrow_part).max(T::MissedProofSlash::get());
+            let reporter_cut = T::ReporterShare::get() * total.saturating_sub(price);
+            let client_cut = total.saturating_sub(reporter_cut);
+            // Client first: if stake runs short, compensation outranks the bounty.
+            let _ = T::Providers::slash(&provider, client_cut, &ctx.client);
+            let _ = T::Providers::slash(&provider, reporter_cut, &reporter);
+            T::Providers::note_fault(&provider);
+
+            let misses = Misses::<T>::mutate((deal_id, shard_idx), |bits| {
+                bits.insert(epoch);
+                bits.count_since(current, T::MissWindowEpochs::get())
+            });
+            Self::deposit_event(Event::MissReported { deal_id, shard_idx, epoch });
+
+            if misses >= T::MaxMissesInWindow::get() as u32 {
+                let fault = ctx
+                    .escrow_per_shard
+                    .saturating_mul(T::FaultSlashEscrowMultiple::get().into())
+                    .max(T::FaultSlash::get());
+                let bounty = T::Providers::slash(&provider, fault, &T::Deals::deals_account());
+                T::Deals::on_shard_faulted(deal_id, shard_idx, &provider, bounty);
+                Misses::<T>::remove((deal_id, shard_idx)); // repair provider starts clean
+                Self::deposit_event(Event::ShardFaultEscalated { deal_id, shard_idx });
+            }
+            Ok(())
+        }
+    }
+
+    impl<T: Config> Pallet<T> {
+        /// All `report_missed` preconditions, returning the deal context. Shared by
+        /// the extrinsic and [`Self::is_reportable`] so they cannot diverge.
+        fn check_reportable(
+            deal_id: DealId,
+            shard_idx: ShardIndex,
+            epoch: EpochIndex,
+        ) -> Result<ProofContext<T::AccountId, BalanceOf<T>>, DispatchError> {
             let ctx = T::Deals::proof_context(deal_id, shard_idx)
                 .ok_or(Error::<T>::NotActivated)?;
             let current = Self::epoch_now();
+            ensure!(epoch > ctx.activated_epoch, Error::<T>::BeforeActivation);
             ensure!(epoch <= ctx.end_epoch, Error::<T>::AfterEnd);
             ensure!(current >= epoch.saturating_add(2), Error::<T>::TooEarly);
             ensure!(
@@ -253,37 +351,21 @@ pub mod pallet {
                 !MissRecord::<T>::contains_key((deal_id, shard_idx), epoch),
                 Error::<T>::AlreadyReported
             );
-
-            MissRecord::<T>::insert((deal_id, shard_idx), epoch, ());
-            let provider = ctx.provider.clone();
-
-            // Split MissedProofSlash 50/50 reporter/client (direct compensation).
-            let slash = T::MissedProofSlash::get();
-            let two: BalanceOf<T> = 2u32.into();
-            let half = slash / two;
-            let other = slash.saturating_sub(half);
-            let _ = T::Providers::slash(&provider, half, &reporter);
-            let _ = T::Providers::slash(&provider, other, &ctx.client);
-            T::Providers::note_fault(&provider);
-
-            let misses = Misses::<T>::mutate((deal_id, shard_idx), |m| {
-                *m = m.saturating_add(1);
-                *m
-            });
-            Self::deposit_event(Event::MissReported { deal_id, shard_idx, epoch });
-
-            if misses >= T::MaxConsecutiveMisses::get() {
-                let bounty =
-                    T::Providers::slash(&provider, T::FaultSlash::get(), &T::Deals::deals_account());
-                T::Deals::on_shard_faulted(deal_id, shard_idx, &provider, bounty);
-                Misses::<T>::remove((deal_id, shard_idx)); // reset for the repair provider
-                Self::deposit_event(Event::ShardFaultEscalated { deal_id, shard_idx });
-            }
-            Ok(())
+            Ok(ctx)
         }
-    }
 
-    impl<T: Config> Pallet<T> {
+        /// Read-only: would `report_missed(deal_id, shard_idx, epoch)` succeed now?
+        /// For watchtowers (and a future runtime API).
+        pub fn is_reportable(deal_id: DealId, shard_idx: ShardIndex, epoch: EpochIndex) -> bool {
+            Self::check_reportable(deal_id, shard_idx, epoch).is_ok()
+        }
+
+        /// Misses currently counted against the shard's provider inside the window.
+        pub fn misses_in_window(deal_id: DealId, shard_idx: ShardIndex) -> u32 {
+            Misses::<T>::get((deal_id, shard_idx))
+                .count_since(Self::epoch_now(), T::MissWindowEpochs::get())
+        }
+
         /// `block_number / EpochDuration`, saturating into `EpochIndex`.
         pub fn epoch_now() -> EpochIndex {
             let dur = T::EpochDuration::get();

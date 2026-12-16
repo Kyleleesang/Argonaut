@@ -5,7 +5,7 @@ use argonaut_primitives_storage::{
 };
 use core::cell::RefCell;
 use frame_support::{derive_impl, parameter_types, traits::Currency};
-use sp_runtime::BuildStorage;
+use sp_runtime::{BuildStorage, Perbill};
 
 type Block = frame_system::mocking::MockBlock<Test>;
 
@@ -38,14 +38,14 @@ impl pallet_balances::Config for Test {
 // so tests can assert the 50/50 payout.
 
 thread_local! {
-    static CTX: RefCell<Option<ProofContext<u64>>> = RefCell::new(None);
+    static CTX: RefCell<Option<ProofContext<u64, u128>>> = RefCell::new(None);
     static SLASHES: RefCell<Vec<(u64, u128, u64)>> = RefCell::new(Vec::new());
     static FAULTS: RefCell<Vec<(DealId, ShardIndex, u64, u128)>> = RefCell::new(Vec::new());
 }
 
 pub const DEALS_ACCOUNT: u64 = 999;
 
-pub fn set_ctx(ctx: ProofContext<u64>) {
+pub fn set_ctx(ctx: ProofContext<u64, u128>) {
     CTX.with(|c| *c.borrow_mut() = Some(ctx));
 }
 pub fn slashes() -> Vec<(u64, u128, u64)> {
@@ -56,8 +56,8 @@ pub fn faults() -> Vec<(DealId, ShardIndex, u64, u128)> {
 }
 
 pub struct MockDeals;
-impl DealInspector<u64> for MockDeals {
-    fn proof_context(_deal: DealId, _shard: ShardIndex) -> Option<ProofContext<u64>> {
+impl DealInspector<u64, u128> for MockDeals {
+    fn proof_context(_deal: DealId, _shard: ShardIndex) -> Option<ProofContext<u64, u128>> {
         CTX.with(|c| c.borrow().clone())
     }
 }
@@ -98,8 +98,12 @@ parameter_types! {
     pub const BeaconDelay: u64 = 2;
     pub const BeaconRetention: EpochIndex = 8;
     pub const ReportWindow: EpochIndex = 4;
-    pub const MissedSlash: u128 = 100;
-    pub const FaultSlashAmt: u128 = 1_000;
+    pub const MissedSlash: u128 = 1;
+    pub const FaultSlashAmt: u128 = 1;
+    pub const MissEscrowShareP: Perbill = Perbill::from_percent(5);
+    pub const ReporterShareP: Perbill = Perbill::from_percent(10);
+    pub const FaultMultiple: u32 = 1;
+    pub const MissWindow: EpochIndex = 8;
     pub const MaxMisses: u8 = 3;
 }
 
@@ -114,7 +118,11 @@ impl pallet_storage_proofs::Config for Test {
     type ReportWindowEpochs = ReportWindow;
     type MissedProofSlash = MissedSlash;
     type FaultSlash = FaultSlashAmt;
-    type MaxConsecutiveMisses = MaxMisses;
+    type MissEscrowShare = MissEscrowShareP;
+    type ReporterShare = ReporterShareP;
+    type FaultSlashEscrowMultiple = FaultMultiple;
+    type MissWindowEpochs = MissWindow;
+    type MaxMissesInWindow = MaxMisses;
 }
 
 /// Set the block number so `epoch_now() == e` (EpochDuration = 10 blocks).

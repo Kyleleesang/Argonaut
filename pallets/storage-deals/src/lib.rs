@@ -394,6 +394,18 @@ pub mod pallet {
         }
 
         /// Pull vested earnings for one shard (time-based; D.5.2).
+        ///
+        /// # Call semantics (what a watchtower/daemon may rely on)
+        /// - Caller must be the shard's provider; the assignment must be
+        ///   `Activated` or `Faulted` (a faulted shard can still claim up to its
+        ///   fault epoch - 1).
+        /// - Pays `price` for each whole epoch in `(claimed_through, upper]` where
+        ///   `upper = min(current - 1, end_epoch, fault_epoch - 1)`; the call is
+        ///   safe to repeat and fails with `NothingToClaim` when nothing is due.
+        /// - The cursor advances only by the whole epochs actually paid, so a short
+        ///   payment is retried on the next call.
+        /// - Unclaimed earnings are forfeited when the deal closes; claim before
+        ///   `end_epoch + CloseGraceEpochs`.
         #[pallet::call_index(3)]
         #[pallet::weight(Weight::from_parts(10_000, 0))]
         pub fn claim_earnings(
@@ -617,8 +629,11 @@ pub mod pallet {
     }
 
     // ── DealInspector (read side, consumed by storage-proofs) ───────────────
-    impl<T: Config> DealInspector<T::AccountId> for Pallet<T> {
-        fn proof_context(deal_id: DealId, shard: ShardIndex) -> Option<ProofContext<T::AccountId>> {
+    impl<T: Config> DealInspector<T::AccountId, BalanceOf<T>> for Pallet<T> {
+        fn proof_context(
+            deal_id: DealId,
+            shard: ShardIndex,
+        ) -> Option<ProofContext<T::AccountId, BalanceOf<T>>> {
             let deal = Deals::<T>::get(deal_id)?;
             if !matches!(deal.state, DealState::Active | DealState::Degraded) {
                 return None;
@@ -628,6 +643,7 @@ pub mod pallet {
                 return None;
             }
             let s = deal.params.shards.get(shard as usize)?.clone();
+            let escrow_per_shard = Self::per_shard_escrow(&deal.params).ok()?;
             Some(ProofContext {
                 provider: a.provider,
                 client: deal.client,
@@ -635,6 +651,9 @@ pub mod pallet {
                 shard_size: s.size,
                 challenge_rate_ppm: deal.params.challenge_rate_ppm,
                 end_epoch: deal.end_epoch,
+                activated_epoch: a.activated_epoch,
+                price_per_shard_epoch: deal.params.price_per_shard_epoch,
+                escrow_per_shard,
             })
         }
     }
