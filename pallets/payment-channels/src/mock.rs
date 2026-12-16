@@ -1,7 +1,10 @@
 use crate as pallet_payment_channels;
 use argonaut_primitives_falcon::FalconPublic;
 use core::cell::RefCell;
-use frame_support::{derive_impl, traits::ConstU128};
+use frame_support::{
+    derive_impl,
+    traits::{ConstU128, ConstU64},
+};
 use pallet_falcon_registry::KeyProvider;
 use sp_core::crypto::AccountId32;
 use sp_runtime::BuildStorage;
@@ -53,6 +56,7 @@ impl pallet_payment_channels::Config for Test {
     type Currency = Balances;
     type KeyProvider = MockKeys;
     type MinDeposit = ConstU128<10>;
+    type SettleGraceBlocks = ConstU64<5>;
 }
 
 pub fn new_test_ext() -> sp_io::TestExternalities {

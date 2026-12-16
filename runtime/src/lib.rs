@@ -265,6 +265,8 @@ parameter_types! {
         Perbill::from_percent(pallet_storage_proofs::parameters::REPORTER_SHARE_PERCENT);
     pub const StorageFaultEscrowMultiple: u32 =
         pallet_storage_proofs::parameters::FAULT_SLASH_ESCROW_MULTIPLE;
+    pub const ChannelSettleGrace: BlockNumber =
+        pallet_payment_channels::parameters::SETTLE_GRACE_BLOCKS;
     pub const ChannelMinDeposit: Balance =
         pallet_payment_channels::parameters::MIN_DEPOSIT_ED_MULTIPLE * EXISTENTIAL_DEPOSIT;
 }
@@ -315,6 +317,7 @@ impl pallet_payment_channels::Config for Runtime {
     type Currency = Balances;
     type KeyProvider = FalconRegistry;
     type MinDeposit = ChannelMinDeposit;
+    type SettleGraceBlocks = ChannelSettleGrace;
 }
 
 // ── Construct runtime ─────────────────────────────────────────────────────────
