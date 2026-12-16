@@ -1,6 +1,8 @@
 //! Real `sc-network` transport for the two protocols declared in `lib.rs`:
-//! `/argonaut/prism/blocks/1` (notifications, flood gossip) and
-//! `/argonaut/prism/sync/1` (request/response, orphan/catch-up fetch).
+//! `{id}/prism/blocks/1` (notifications, flood gossip) and
+//! `{id}/prism/sync/1` (request/response, orphan/catch-up fetch), where `{id}`
+//! is `/{genesis_hash_hex}/{consensus_params_hash_hex}` (D-5, see
+//! `PrismProtocolNames`).
 //!
 //! Protocol *config* construction (`blocks_protocol_config`/`sync_protocol_config`)
 //! must run before `sc_service::build_network` is called -- see
@@ -12,7 +14,7 @@
 //! protocol configs, generic over `N: NetworkBackend` so it works with either
 //! network backend (`NetworkWorker`/libp2p or `Litep2pNetworkBackend`) the node
 //! is started with.
-use crate::{handle_announcement, BlockAnnouncement, SeenCache, SyncRequest, SyncResponse};
+use crate::{handle_announcement, BlockAnnouncement, PrismProtocolNames, SeenCache, SyncRequest, SyncResponse};
 use argonaut_primitives_prism::{block_hash, H256};
 use argonaut_prism_chain::PrismChain;
 use argonaut_prism_db::PrismDb;
@@ -119,7 +121,7 @@ pub(crate) fn serve_get_blocks_with_budget(
 }
 use std::sync::{Arc, Mutex};
 
-/// Build the `/argonaut/prism/blocks/1` notification protocol config + its
+/// Build the blocks notification protocol config + its
 /// `NotificationService` handle.
 ///
 /// GRANDPA and the transactions protocol both register with zero dedicated
@@ -131,6 +133,7 @@ use std::sync::{Arc, Mutex};
 /// generous slot budget) -- simpler, and sufficient for gossiping between the
 /// small number of peers a devnet actually has.
 pub fn blocks_protocol_config<B, N>(
+    names: &PrismProtocolNames,
     metrics: NotificationMetrics,
     peer_store_handle: Arc<dyn sc_network::config::PeerStoreProvider>,
 ) -> (N::NotificationProtocolConfig, Box<dyn NotificationService>)
@@ -139,7 +142,7 @@ where
     N: NetworkBackend<B, <B as BlockT>::Hash>,
 {
     N::notification_config(
-        ProtocolName::from(crate::PRISM_BLOCKS_PROTOCOL),
+        names.blocks.clone(),
         Vec::new(),
         1024 * 1024,
         None,
@@ -154,10 +157,11 @@ where
     )
 }
 
-/// Build the `/argonaut/prism/sync/1` request/response protocol config. The
+/// Build the sync request/response protocol config. The
 /// caller keeps the returned `IncomingRequest` receiver to answer requests
 /// (see `PrismNetworkWorker::run`'s handling below).
 pub fn sync_protocol_config<B, N>(
+    names: &PrismProtocolNames,
     inbound_queue: async_channel::Sender<IncomingRequest>,
 ) -> N::RequestResponseProtocolConfig
 where
@@ -165,7 +169,7 @@ where
     N: NetworkBackend<B, <B as BlockT>::Hash>,
 {
     N::request_response_config(
-        ProtocolName::from(crate::PRISM_SYNC_PROTOCOL),
+        names.sync.clone(),
         Vec::new(),
         1024 * 1024,
         16 * 1024 * 1024,
@@ -175,7 +179,7 @@ where
 }
 
 /// Drives both protocols for a running node: gossips/validates/inserts blocks
-/// received over `/argonaut/prism/blocks/1`, answers `/argonaut/prism/sync/1`
+/// received over the blocks protocol, answers the sync protocol
 /// requests from `db`, and floods newly-mined blocks (received over
 /// `mined_blocks`) to connected peers.
 pub struct PrismNetworkWorker {
@@ -194,10 +198,13 @@ pub struct PrismNetworkWorker {
     peers: HashSet<PeerId>,
     /// N-6: see `CantServe`.
     cant_serve: CantServe,
+    /// D-5: the genesis/params-bound sync protocol name outbound requests use.
+    sync_protocol: ProtocolName,
 }
 
 impl PrismNetworkWorker {
     pub fn new(
+        protocol_names: &PrismProtocolNames,
         notification_service: Box<dyn NotificationService>,
         sync_requests: async_channel::Receiver<IncomingRequest>,
         network: Arc<dyn NetworkServiceTrait>,
@@ -218,6 +225,7 @@ impl PrismNetworkWorker {
                 seen: SeenCache::new(),
                 peers: HashSet::new(),
                 cant_serve: CantServe::default(),
+                sync_protocol: protocol_names.sync.clone(),
             },
             mined_tx,
         )
@@ -243,7 +251,7 @@ impl PrismNetworkWorker {
         let mut missing = missing;
         missing.truncate(MAX_GET_BLOCKS_HASHES);
         let request = SyncRequest::GetBlocks(missing).encode();
-        let Some(response) = sync_request(&self.network, from, request).await else { return };
+        let Some(response) = sync_request(&self.network, self.sync_protocol.clone(), from, request).await else { return };
         let Ok(SyncResponse::Blocks(blocks)) = SyncResponse::decode(&mut response.as_slice()) else {
             return;
         };
@@ -340,7 +348,7 @@ impl PrismNetworkWorker {
     /// node) still get it every tick.
     async fn request_status_and_maybe_backfill(&mut self, peer: PeerId) {
         let request = SyncRequest::GetStatus.encode();
-        let Some(response) = sync_request(&self.network, peer, request).await else { return };
+        let Some(response) = sync_request(&self.network, self.sync_protocol.clone(), peer, request).await else { return };
         let Ok(SyncResponse::Status { voter_tips, unreferenced_proposers, unreferenced_tx_blocks, .. }) =
             SyncResponse::decode(&mut response.as_slice())
         else {
@@ -395,7 +403,7 @@ impl PrismNetworkWorker {
         while !pending.is_empty() {
             let batch: Vec<H256> = pending.keys().take(BATCH).copied().collect();
             let request = SyncRequest::GetBlocks(batch.clone()).encode();
-            let Some(response) = sync_request(&self.network, peer, request).await else {
+            let Some(response) = sync_request(&self.network, self.sync_protocol.clone(), peer, request).await else {
                 // Peer unreachable this round -- drop the batch rather than
                 // spin on a dead peer; a live peer re-advertises via the
                 // next periodic status check.
@@ -507,7 +515,7 @@ impl PrismNetworkWorker {
     }
 }
 
-/// B-8: send a `/argonaut/prism/sync/1` request via `start_request`
+/// B-8: send a sync-protocol request via `start_request`
 /// (callback-based) rather than the trait's async `request` wrapper --
 /// `Litep2pNetworkService::request` is a bare `unimplemented!()` (see
 /// `sc-network`'s litep2p backend source), so every call site that used it
@@ -533,13 +541,14 @@ impl PrismNetworkWorker {
 /// distinguishing.
 async fn sync_request(
     network: &Arc<dyn NetworkServiceTrait>,
+    protocol: ProtocolName,
     peer: PeerId,
     payload: Vec<u8>,
 ) -> Option<Vec<u8>> {
     let (tx, rx) = futures::channel::oneshot::channel();
     network.start_request(
         peer,
-        ProtocolName::from(crate::PRISM_SYNC_PROTOCOL),
+        protocol,
         payload,
         None,
         tx,

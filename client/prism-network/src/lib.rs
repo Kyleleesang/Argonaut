@@ -1,9 +1,11 @@
 //! Prism gossip and sync protocols (wired over sc-network notifications + req/resp).
 //!
-//! Two protocols per §3.6:
-//! - `/argonaut/prism/blocks/1` (notifications): push full PrismBlocks to peers.
+//! Two protocols per §3.6 (D-5: the names are bound to the genesis hash and a
+//! consensus-parameter hash, see [`PrismProtocolNames`]; `<id>` below stands
+//! for `/{genesis_hash_hex}/{params_hash_hex}`):
+//! - `<id>/prism/blocks/1` (notifications): push full PrismBlocks to peers.
 //!   If tx blocks exceed notification size comfort, announce hash and serve via sync.
-//! - `/argonaut/prism/sync/1` (request/response): `GetBlocks(Vec<H256>) → Vec<PrismBlock>`
+//! - `<id>/prism/sync/1` (request/response): `GetBlocks(Vec<H256>) → Vec<PrismBlock>`
 //!   for orphan resolution and initial sync.
 //!
 //! On receive: validate_block → insert_block → re-gossip valid blocks (flood + seen-cache).
@@ -11,8 +13,101 @@
 use argonaut_primitives_prism::{validate_block, PrismBlock, Params, H256};
 use parity_scale_codec::{Decode, Encode};
 
-pub const PRISM_BLOCKS_PROTOCOL: &str = "/argonaut/prism/blocks/1";
-pub const PRISM_SYNC_PROTOCOL: &str = "/argonaut/prism/sync/1";
+/// D-5: protocol-name suffixes. The full names are built by
+/// [`PrismProtocolNames::new`], which prepends the network identity.
+pub const PRISM_BLOCKS_PROTOCOL_SUFFIX: &str = "/prism/blocks/1";
+pub const PRISM_SYNC_PROTOCOL_SUFFIX: &str = "/prism/sync/1";
+
+/// D-5: hash of the consensus parameters that live in the chain spec's
+/// `properties` (and therefore do not affect the Substrate genesis hash).
+/// Two nodes whose parameters differ get different [`PrismProtocolNames`] and
+/// so can never open a Prism substream or exchange sync requests.
+///
+/// Takes plain integers (not the node crate's `PrismChainSpecParams`) so this
+/// crate stays independent of the node; the argument order is part of the
+/// network identity, do not reorder.
+pub fn consensus_params_hash(
+    m_voter_chains: u16,
+    difficulty_shift: u32,
+    target_interval_ms: u64,
+    k_deep_confirmation: u64,
+    beta_percent: u64,
+    eps_exponent: u64,
+) -> H256 {
+    let preimage = (
+        b"argonaut/prism/consensus-params/1".to_vec(),
+        m_voter_chains,
+        difficulty_shift,
+        target_interval_ms,
+        k_deep_confirmation,
+        beta_percent,
+        eps_exponent,
+    )
+        .encode();
+    H256::from(sp_core::hashing::blake2_256(&preimage))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// D-5: the two Prism protocol names, bound to this network's identity the
+/// same way Substrate names its own protocols (`/{genesis_hash_hex}/...`),
+/// with the [`consensus_params_hash`] in the position Substrate uses for the
+/// fork id: `/{genesis_hex}/{params_hash_hex}/prism/blocks/1`.
+#[derive(Clone, Debug)]
+pub struct PrismProtocolNames {
+    pub blocks: sc_network::ProtocolName,
+    pub sync: sc_network::ProtocolName,
+}
+
+impl PrismProtocolNames {
+    pub fn new(genesis_hash: impl AsRef<[u8]>, params_hash: &H256) -> Self {
+        let (blocks, sync) = Self::name_strings(genesis_hash.as_ref(), params_hash);
+        PrismProtocolNames { blocks: blocks.into(), sync: sync.into() }
+    }
+
+    fn name_strings(genesis_hash: &[u8], params_hash: &H256) -> (String, String) {
+        let id = format!("/{}/{}", hex_lower(genesis_hash), hex_lower(params_hash.as_bytes()));
+        (
+            format!("{id}{PRISM_BLOCKS_PROTOCOL_SUFFIX}"),
+            format!("{id}{PRISM_SYNC_PROTOCOL_SUFFIX}"),
+        )
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn params_hash_changes_with_every_field() {
+        let base = consensus_params_hash(100, 4, 1_000, 6, 25, 6);
+        assert_eq!(base, consensus_params_hash(100, 4, 1_000, 6, 25, 6));
+        assert_ne!(base, consensus_params_hash(101, 4, 1_000, 6, 25, 6));
+        assert_ne!(base, consensus_params_hash(100, 5, 1_000, 6, 25, 6));
+        assert_ne!(base, consensus_params_hash(100, 4, 1_001, 6, 25, 6));
+        assert_ne!(base, consensus_params_hash(100, 4, 1_000, 7, 25, 6));
+        assert_ne!(base, consensus_params_hash(100, 4, 1_000, 6, 26, 6));
+        assert_ne!(base, consensus_params_hash(100, 4, 1_000, 6, 25, 7));
+    }
+
+    #[test]
+    fn protocol_names_bind_genesis_and_params() {
+        let g1 = H256::repeat_byte(0xab);
+        let g2 = H256::repeat_byte(0xcd);
+        let p1 = consensus_params_hash(100, 4, 1_000, 6, 25, 6);
+        let p2 = consensus_params_hash(100, 5, 1_000, 6, 25, 6);
+        let (b, s) = PrismProtocolNames::name_strings(g1.as_bytes(), &p1);
+        assert_eq!(b, format!("/{}/{}/prism/blocks/1", "ab".repeat(32), hex_lower(p1.as_bytes())));
+        assert!(s.ends_with("/prism/sync/1"));
+        assert_ne!(b, PrismProtocolNames::name_strings(g2.as_bytes(), &p1).0);
+        assert_ne!(b, PrismProtocolNames::name_strings(g1.as_bytes(), &p2).0);
+        let names = PrismProtocolNames::new(g1, &p1);
+        assert_eq!(&*names.blocks, b.as_str());
+        assert_eq!(&*names.sync, s.as_str());
+    }
+}
 
 /// N-3: capacity of the gossip seen-cache. Bounded so a flood of distinct
 /// valid blocks can't grow it for the life of the process.
