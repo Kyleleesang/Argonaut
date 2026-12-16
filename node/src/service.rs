@@ -14,6 +14,7 @@ use sc_telemetry::{Telemetry, TelemetryWorker};
 use sp_blockchain::HeaderBackend;
 use sc_transaction_pool_api::{InPoolTransaction, OffchainTransactionPoolFactory, TransactionPool};
 use std::{
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -110,6 +111,56 @@ pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
     })
 }
 
+/// N-9: where the PrismDb lives. Next to the Substrate database (sibling of
+/// its `full` dir, i.e. `<base>/chains/<id>/db/prism`), because
+/// `PurgeChainCmd` removes `database.path().parent()` -- so purge-chain takes
+/// the PrismDb with it. Falls back to `<chain config dir>/db/prism` for a
+/// database source with no on-disk path.
+pub fn prism_db_path(database: &sc_service::DatabaseSource, chain_config_dir: PathBuf) -> PathBuf {
+    database
+        .path()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| chain_config_dir.join("db"))
+        .join("prism")
+}
+
+/// N-9/D-5: refuse to start, with an actionable message, when an existing
+/// PrismDb was created for a different genesis, or (retargeting is off) holds
+/// a persisted difficulty that differs from this chain spec's. Runs before
+/// `PrismChain::with_db`, which would otherwise panic on the genesis
+/// `assert_eq!` or silently let the persisted target override the spec's.
+pub fn check_prism_db_matches(
+    db: &PrismDb,
+    params: &PrismParams,
+    db_path: &Path,
+) -> Result<(), String> {
+    use argonaut_prism_db::columns;
+    if let Ok(Some(stored)) = db.get_h256(columns::CHAIN_SPEC_GENESIS, b"current") {
+        if stored != params.chain_spec_genesis {
+            return Err(format!(
+                "PrismDb at {db_path:?} was created for a different chain (genesis {stored:?}, \
+                 this node's genesis is {:?}). Run `purge-chain` for this chain, or pass the \
+                 matching `--chain` / a different `--base-path`.",
+                params.chain_spec_genesis,
+            ));
+        }
+    }
+    if !params.retarget_enabled {
+        if let Ok(Some(stored)) = db.get_u256(columns::CURRENT_DIFFICULTY_TARGET, b"current") {
+            if stored != params.difficulty {
+                return Err(format!(
+                    "PrismDb at {db_path:?} holds difficulty target {stored} but the chain spec \
+                     (prismDifficultyShift) gives {}; retargeting is off, so this would silently \
+                     override the spec. Run `purge-chain` or restore the original chain spec.",
+                    params.difficulty,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Builds a new service for a full client.
 ///
 /// `prism_prune`/`prism_k_prune` are `--prism-prune`/`--prism-k-prune` off
@@ -196,8 +247,11 @@ pub fn new_full<N: sc_network::NetworkBackend<Block, <Block as sp_runtime::trait
     // hash is a natural per-network-unique anchor already agreed on by
     // every node (it's baked into the chain spec), so no separate
     // Prism-specific genesis config is needed.
+    // D-5: strict parse -- a missing or malformed consensus property is a
+    // hard error here, not a silent fall back to the default.
     let prism_chain_spec_params =
-        crate::chain_spec::prism_params_from_properties(&config.chain_spec.properties());
+        crate::chain_spec::prism_params_from_properties_strict(&config.chain_spec.properties())
+            .map_err(ServiceError::Other)?;
     // D-5: fail fast on out-of-range consensus params (see
     // `chain_spec::validate_prism_params`).
     crate::chain_spec::validate_prism_params(&prism_chain_spec_params).map_err(ServiceError::Other)?;
@@ -214,10 +268,26 @@ pub fn new_full<N: sc_network::NetworkBackend<Block, <Block as sp_runtime::trait
         p.chain_spec_genesis = client.info().genesis_hash;
         p
     };
+    // N-9: PrismDb lives next to the Substrate database, under the chain-specific
+    // directory (`<base>/chains/<id>/db/prism`), so `purge-chain` -- which
+    // removes the parent of the Substrate DB path -- deletes both together,
+    // and two chains on one base path no longer share a PrismDb.
+    let prism_db_path = prism_db_path(&config.database, config.base_path.config_dir(config.chain_spec.id()));
+    let legacy_prism_db_path = config.base_path.path().join("prism");
+    if legacy_prism_db_path.exists() {
+        log::warn!(
+            target: "prism",
+            "ignoring legacy PrismDb at {legacy_prism_db_path:?} (PrismDb now lives at \
+             {prism_db_path:?}); delete the old directory once you no longer need it",
+        );
+    }
     let prism_db = Arc::new(
-        PrismDb::open(&config.base_path.path().join("prism"))
-            .map_err(|e| ServiceError::Other(format!("failed to open PrismDb: {e:?}")))?,
+        PrismDb::open(&prism_db_path)
+            .map_err(|e| ServiceError::Other(format!("failed to open PrismDb at {prism_db_path:?}: {e:?}")))?,
     );
+    // N-9/D-5: clean errors (instead of a panic in `PrismChain::with_db`) when
+    // the stored PrismDb doesn't match this node's genesis or difficulty.
+    check_prism_db_matches(&prism_db, &prism_params, &prism_db_path).map_err(ServiceError::Other)?;
     let prism_chain = Arc::new(Mutex::new(PrismChain::with_db(prism_params.clone(), prism_db.clone())));
 
     // B-15: chain-spec-driven β/ε (`prismBetaPercent`/`prismEpsExponent`)
@@ -400,4 +470,71 @@ pub fn new_full<N: sc_network::NetworkBackend<Block, <Block as sp_runtime::trait
 
     network_starter.start_network();
     Ok(task_manager)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use argonaut_prism_db::columns;
+    use sp_core::{H256, U256};
+
+    fn params(genesis: H256, shift: u32) -> PrismParams {
+        let mut p = PrismParams::testnet();
+        p.retarget_enabled = false;
+        p.set_combined_target(U256::max_value() >> shift);
+        p.chain_spec_genesis = genesis;
+        p
+    }
+
+    // N-9: the PrismDb sits inside the directory purge-chain removes.
+    #[test]
+    fn prism_db_path_is_under_the_purged_directory() {
+        let src = sc_service::DatabaseSource::ParityDb {
+            path: PathBuf::from("/base/chains/local_testnet/db/full"),
+        };
+        let p = prism_db_path(&src, PathBuf::from("/base/chains/local_testnet"));
+        assert_eq!(p, PathBuf::from("/base/chains/local_testnet/db/prism"));
+        // purge-chain removes `database.path().parent()`.
+        assert!(p.starts_with(src.path().unwrap().parent().unwrap()));
+    }
+
+    // N-9: a genesis mismatch is a clean error, not a panic.
+    #[test]
+    fn genesis_mismatch_is_an_error_not_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = PrismDb::open(dir.path()).unwrap();
+        db.put_h256(columns::CHAIN_SPEC_GENESIS, b"current", &H256::repeat_byte(1)).unwrap();
+        assert!(check_prism_db_matches(&db, &params(H256::repeat_byte(1), 20), dir.path()).is_ok());
+        let e = check_prism_db_matches(&db, &params(H256::repeat_byte(2), 20), dir.path())
+            .unwrap_err();
+        assert!(e.contains("purge-chain"), "{e}");
+    }
+
+    // D-5: a persisted difficulty differing from the spec's is refused while
+    // retargeting is off.
+    #[test]
+    fn difficulty_mismatch_is_refused_when_retarget_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = PrismDb::open(dir.path()).unwrap();
+        let g = H256::repeat_byte(7);
+        let spec = params(g, 20);
+        // Fresh DB: nothing stored, fine.
+        assert!(check_prism_db_matches(&db, &spec, dir.path()).is_ok());
+        // Stored target equal to the spec's: fine.
+        db.put_u256(columns::CURRENT_DIFFICULTY_TARGET, b"current", &spec.difficulty).unwrap();
+        assert!(check_prism_db_matches(&db, &spec, dir.path()).is_ok());
+        // Stored target from a different shift: refused.
+        db.put_u256(
+            columns::CURRENT_DIFFICULTY_TARGET,
+            b"current",
+            &(U256::max_value() >> 24),
+        )
+        .unwrap();
+        let e = check_prism_db_matches(&db, &spec, dir.path()).unwrap_err();
+        assert!(e.contains("difficulty"), "{e}");
+        // With retargeting on, a persisted target is legitimately different.
+        let mut live = spec.clone();
+        live.retarget_enabled = true;
+        assert!(check_prism_db_matches(&db, &live, dir.path()).is_ok());
+    }
 }

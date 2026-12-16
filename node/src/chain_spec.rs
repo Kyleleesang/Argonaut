@@ -142,6 +142,37 @@ pub fn prism_params_from_properties(properties: &sc_chain_spec::Properties) -> P
     }
 }
 
+/// D-5: strict variant of [`prism_params_from_properties`] for node startup.
+/// Every consensus param must be present, a JSON unsigned integer, and fit its
+/// field type; a missing or malformed key is a hard error naming the key
+/// rather than a silent fall back to the default (which would let two nodes
+/// with differently-written specs disagree on consensus without any warning).
+/// Range checks stay in [`validate_prism_params`].
+pub fn prism_params_from_properties_strict(
+    properties: &sc_chain_spec::Properties,
+) -> Result<PrismChainSpecParams, String> {
+    use prism_property_keys::*;
+    fn get(properties: &sc_chain_spec::Properties, key: &str) -> Result<u64, String> {
+        let v = properties.get(key).ok_or_else(|| {
+            format!("chain spec is missing required consensus property `{key}`; regenerate it with `build-spec`")
+        })?;
+        v.as_u64().ok_or_else(|| {
+            format!("chain spec property `{key}` must be an unsigned integer, got {v}")
+        })
+    }
+    fn narrow<T: TryFrom<u64>>(key: &str, v: u64) -> Result<T, String> {
+        T::try_from(v).map_err(|_| format!("chain spec property `{key}`={v} is out of range for its type"))
+    }
+    Ok(PrismChainSpecParams {
+        m_voter_chains: narrow(M_VOTER_CHAINS, get(properties, M_VOTER_CHAINS)?)?,
+        difficulty_shift: narrow(DIFFICULTY_SHIFT, get(properties, DIFFICULTY_SHIFT)?)?,
+        target_interval_ms: get(properties, TARGET_INTERVAL_MS)?,
+        k_deep_confirmation: get(properties, K_DEEP_CONFIRMATION)?,
+        beta_percent: get(properties, BETA_PERCENT)?,
+        eps_exponent: get(properties, EPS_EXPONENT)?,
+    })
+}
+
 /// D-5: sane ranges for the chain-spec consensus params. Out-of-range values
 /// silently break consensus (m=0 underflows sortition, k=0 confirms at zero
 /// depth, shift >= 256 yields zero difficulty), so startup hard-errors on them
@@ -336,6 +367,40 @@ mod tests {
             let e = validate_prism_params(&bad).unwrap_err();
             assert!(e.contains("out of range"), "{e}");
         }
+    }
+
+    // D-5: strict parsing hard-errors on a missing or malformed key.
+    #[test]
+    fn strict_parse_accepts_full_properties_and_rejects_missing_or_malformed() {
+        let full = prism_properties();
+        assert_eq!(
+            prism_params_from_properties_strict(&full).unwrap(),
+            PrismChainSpecParams::default()
+        );
+        // Every key, removed in turn, is an error that names the key.
+        for key in [
+            prism_property_keys::M_VOTER_CHAINS,
+            prism_property_keys::DIFFICULTY_SHIFT,
+            prism_property_keys::TARGET_INTERVAL_MS,
+            prism_property_keys::K_DEEP_CONFIRMATION,
+            prism_property_keys::BETA_PERCENT,
+            prism_property_keys::EPS_EXPONENT,
+        ] {
+            let mut p = prism_properties();
+            p.remove(key);
+            let e = prism_params_from_properties_strict(&p).unwrap_err();
+            assert!(e.contains(key), "{e}");
+        }
+        let mut p = prism_properties();
+        p.insert(
+            prism_property_keys::DIFFICULTY_SHIFT.into(),
+            serde_json::Value::String("20".into()),
+        );
+        assert!(prism_params_from_properties_strict(&p).is_err());
+        let mut p = prism_properties();
+        p.insert(prism_property_keys::M_VOTER_CHAINS.into(), 70_000u64.into());
+        assert!(prism_params_from_properties_strict(&p).is_err());
+        assert!(prism_params_from_properties_strict(&sc_chain_spec::Properties::new()).is_err());
     }
 
     #[test]
