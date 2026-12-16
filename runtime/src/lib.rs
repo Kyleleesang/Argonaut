@@ -234,6 +234,7 @@ pub const FALCON_KEY_DEPOSIT: Balance = 1 * EXISTENTIAL_DEPOSIT;
 
 impl pallet_falcon_registry::Config for Runtime {
     type RuntimeEvent = RuntimeEvent;
+    type RuntimeHoldReason = RuntimeHoldReason;
     type Currency = Balances;
     type KeyDeposit = ConstU128<FALCON_KEY_DEPOSIT>;
 }

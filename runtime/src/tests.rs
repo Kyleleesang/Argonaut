@@ -303,3 +303,50 @@ fn registry_mode_extrinsic_is_smaller_than_bootstrap_by_roughly_the_omitted_publ
          (bootstrap {bootstrap_len}B, registry {registry_len}B)"
     );
 }
+
+/// Drive `validate` + `prepare` for a bootstrap tx signed by `seed`'s key, with the
+/// account funded to `balance`; returns (account, validate's candidate flag).
+fn bootstrap_validate_prepare(seed: u8, balance: u128) -> (AccountId, bool) {
+    let (sign_key, vrfy_key) = keypair(seed);
+    let account = AccountId::from(blake3_hash(&vrfy_key));
+    Balances::make_free_balance_be(&account, balance);
+    let call = remark_call();
+    let msg_hash = call.using_encoded(blake3_hash);
+    let sig = FalconSignature(BoundedVec::try_from(sign(&sign_key, seed + 1, &msg_hash)).unwrap());
+    let pk = FalconPublic(BoundedVec::try_from(vrfy_key).unwrap());
+    let ext = CheckFalconSignature::bootstrap(sig, pk);
+    let info = DispatchInfo::default();
+    let (_v, val, origin) = ext
+        .validate(RuntimeOrigin::none(), &call, &info, 0, (), &TxBaseImplication(&call), TransactionSource::External)
+        .expect("signature is valid");
+    let candidate = val.is_some();
+    ext.prepare(val, &origin, &call, &info, 0).expect("prepare never fails");
+    (account, candidate)
+}
+
+/// W-3: an account that cannot cover deposit + fee is not a registration
+/// candidate: the tx stays valid and nothing is reserved.
+#[test]
+fn bootstrap_skips_auto_register_when_deposit_unaffordable() {
+    new_test_ext().execute_with(|| {
+        // Above ED but below ED + deposit.
+        let (account, candidate) = bootstrap_validate_prepare(40, crate::EXISTENTIAL_DEPOSIT + 1);
+        assert!(!candidate);
+        assert!(FalconRegistry::keys(&account).is_none());
+        assert_eq!(Balances::reserved_balance(&account), 0);
+    });
+}
+
+/// W-3: after `deregister_key`, a later bootstrap tx must not re-register.
+#[test]
+fn bootstrap_does_not_reregister_after_deregister_key() {
+    new_test_ext().execute_with(|| {
+        let (_sk, vrfy_key) = keypair(42);
+        let account = register(&vrfy_key, 0);
+        assert_ok!(FalconRegistry::deregister_key(RuntimeOrigin::signed(account.clone())));
+        let (account2, candidate) = bootstrap_validate_prepare(42, 10_000);
+        assert_eq!(account, account2);
+        assert!(!candidate);
+        assert!(FalconRegistry::keys(&account).is_none());
+    });
+}

@@ -1,6 +1,10 @@
-use crate::{mock::*, Error, Event, KeyProvider};
+use crate::{mock::*, Error, Event, HoldReason, KeyProvider};
 use argonaut_primitives_falcon::{falcon_crypto, FalconPublic};
-use frame_support::{assert_noop, assert_ok, traits::Currency, BoundedVec};
+use frame_support::{
+    assert_noop, assert_ok,
+    traits::{fungible::InspectHold, Currency},
+    BoundedVec,
+};
 use sp_core::crypto::AccountId32;
 
 /// A structurally-valid-length Falcon public key filled with `byte`. `register_key`
@@ -133,5 +137,66 @@ fn key_provider_returns_none_for_unregistered_account() {
     new_test_ext().execute_with(|| {
         let who = account_for(&falcon_pk(10));
         assert_eq!(<FalconRegistry as KeyProvider<AccountId32>>::key_of(&who), None);
+    });
+}
+
+/// W-5: the deposit is a `HoldReason::FalconKey` hold, not an unnamed reserve.
+#[test]
+fn deposit_is_a_named_hold() {
+    new_test_ext().execute_with(|| {
+        let pk = falcon_pk(11);
+        let who = account_for(&pk);
+        Balances::make_free_balance_be(&who, 1_000);
+        assert_ok!(FalconRegistry::register_key(RuntimeOrigin::signed(who.clone()), pk));
+
+        assert_eq!(
+            Balances::balance_on_hold(&RuntimeHoldReason::FalconRegistry(HoldReason::FalconKey), &who),
+            100
+        );
+        assert_eq!(FalconRegistry::key_deposit_of(&who), Some(100));
+    });
+}
+
+/// W-5: a change of `KeyDeposit` between register and deregister must release
+/// exactly what was held, not the new amount.
+#[test]
+fn deregister_releases_the_stored_amount_after_a_price_change() {
+    new_test_ext().execute_with(|| {
+        let pk = falcon_pk(12);
+        let who = account_for(&pk);
+        Balances::make_free_balance_be(&who, 1_000);
+        assert_ok!(FalconRegistry::register_key(RuntimeOrigin::signed(who.clone()), pk));
+
+        KeyDepositAmount::set(40);
+        assert_ok!(FalconRegistry::deregister_key(RuntimeOrigin::signed(who.clone())));
+
+        assert_eq!(Balances::reserved_balance(&who), 0);
+        assert_eq!(Balances::free_balance(&who), 1_000);
+        assert_eq!(FalconRegistry::key_deposit_of(&who), None);
+        KeyDepositAmount::set(100);
+    });
+}
+
+/// W-3: after a deliberate `deregister_key`, auto-registration must not
+/// silently re-register; an explicit `register_key` re-enables it.
+#[test]
+fn deregister_opts_out_of_auto_registration_until_explicit_register() {
+    new_test_ext().execute_with(|| {
+        let pk = falcon_pk(13);
+        let who = account_for(&pk);
+        Balances::make_free_balance_be(&who, 1_000);
+        assert!(FalconRegistry::can_auto_register(&who));
+
+        assert_ok!(FalconRegistry::register_key(RuntimeOrigin::signed(who.clone()), pk.clone()));
+        assert_ok!(FalconRegistry::deregister_key(RuntimeOrigin::signed(who.clone())));
+
+        assert!(!FalconRegistry::can_auto_register(&who));
+        assert!(FalconRegistry::auto_register(who.clone(), pk.clone()).is_err());
+        assert_eq!(FalconRegistry::keys(&who), None);
+
+        assert_ok!(FalconRegistry::register_key(RuntimeOrigin::signed(who.clone()), pk.clone()));
+        assert_ok!(FalconRegistry::deregister_key(RuntimeOrigin::signed(who.clone())));
+        // Explicit register cleared the flag, but the second deregister set it again.
+        assert!(!FalconRegistry::can_auto_register(&who));
     });
 }

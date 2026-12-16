@@ -6,8 +6,10 @@
 //! - Registry: tx carries only (signature); this pallet provides the pk lookup.
 //!   ~897 bytes saved per tx.
 //!
-//! Registration requires a storage deposit (`KeyDeposit`) to deter state spam.
-//! Deregistration refunds the deposit.
+//! Registration requires a storage deposit (`KeyDeposit`) to deter state spam,
+//! taken as a `HoldReason::FalconKey` hold. The amount actually held is stored
+//! (`KeyDeposits`) and that stored amount is what deregistration releases, so a
+//! later change of `KeyDeposit` can never release the wrong amount.
 //!
 //! The `KeyProvider` trait is consumed by `CheckFalconSignature` TransactionExtension.
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -40,12 +42,23 @@ pub mod pallet {
     use argonaut_primitives_falcon::{falcon_crypto, FalconPublic};
     use frame_support::{
         pallet_prelude::*,
-        traits::{Currency, ReservableCurrency},
+        traits::{
+            fungible::{hold::Mutate as HoldMutate, Inspect},
+            tokens::Precision,
+        },
     };
     use frame_system::pallet_prelude::*;
 
-    type BalanceOf<T> =
-        <<T as Config>::Currency as Currency<<T as frame_system::Config>::AccountId>>::Balance;
+    pub type BalanceOf<T> =
+        <<T as Config>::Currency as Inspect<<T as frame_system::Config>::AccountId>>::Balance;
+
+    /// Reasons this pallet places a hold on funds (aggregated into `RuntimeHoldReason`).
+    #[pallet::composite_enum]
+    pub enum HoldReason {
+        /// Storage deposit for a registered Falcon public key.
+        #[codec(index = 0)]
+        FalconKey,
+    }
 
     #[pallet::pallet]
     pub struct Pallet<T>(_);
@@ -53,7 +66,9 @@ pub mod pallet {
     #[pallet::config]
     pub trait Config: frame_system::Config {
         type RuntimeEvent: From<Event<Self>> + IsType<<Self as frame_system::Config>::RuntimeEvent>;
-        type Currency: ReservableCurrency<Self::AccountId>;
+        /// The overarching hold reason.
+        type RuntimeHoldReason: From<HoldReason>;
+        type Currency: HoldMutate<Self::AccountId, Reason = Self::RuntimeHoldReason>;
         /// Storage deposit for registering a Falcon public key (~900 bytes of on-chain state).
         /// Refundable on deregistration.
         #[pallet::constant]
@@ -65,6 +80,20 @@ pub mod pallet {
     #[pallet::getter(fn keys)]
     pub type Keys<T: Config> =
         StorageMap<_, Blake2_128Concat, T::AccountId, FalconPublic, OptionQuery>;
+
+    /// The deposit actually held for each registered key (W-5): released
+    /// verbatim on deregistration, regardless of the current `KeyDeposit`.
+    #[pallet::storage]
+    #[pallet::getter(fn key_deposit_of)]
+    pub type KeyDeposits<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, BalanceOf<T>, OptionQuery>;
+
+    /// Accounts that deliberately called `deregister_key`. Auto-registration
+    /// (bootstrap-mode transactions) skips them until they call `register_key`
+    /// explicitly again (W-3).
+    #[pallet::storage]
+    pub type AutoRegisterOptOut<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, (), OptionQuery>;
 
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -87,6 +116,39 @@ pub mod pallet {
 
     #[pallet::call]
     impl<T: Config> Pallet<T> {
+        /// Shared registration path: checks the key matches the account, holds
+        /// the current `KeyDeposit` and records the amount held.
+        fn do_register(who: T::AccountId, pk: FalconPublic) -> DispatchResult {
+            ensure!(!Keys::<T>::contains_key(&who), Error::<T>::AlreadyRegistered);
+
+            // Verify the pk's hash matches the signer's account id.
+            let pk_hash = falcon_crypto::pk_hash(&pk.0);
+            let account_bytes = who.encode();
+            ensure!(pk_hash.as_slice() == account_bytes.as_slice(), Error::<T>::KeyMismatch);
+
+            let deposit = T::KeyDeposit::get();
+            T::Currency::hold(&HoldReason::FalconKey.into(), &who, deposit)
+                .map_err(|_| Error::<T>::InsufficientBalance)?;
+
+            Keys::<T>::insert(&who, pk);
+            KeyDeposits::<T>::insert(&who, deposit);
+            Self::deposit_event(Event::KeyRegistered { who });
+            Ok(())
+        }
+
+        /// Whether `who` may be auto-registered by a bootstrap-mode transaction:
+        /// not yet registered and has not deliberately deregistered (W-3).
+        pub fn can_auto_register(who: &T::AccountId) -> bool {
+            !Keys::<T>::contains_key(who) && !AutoRegisterOptOut::<T>::contains_key(who)
+        }
+
+        /// Best-effort registration used by the runtime's `CheckFalconSignature`
+        /// extension. Does not clear the opt-out flag; refuses opted-out accounts.
+        pub fn auto_register(who: T::AccountId, pk: FalconPublic) -> DispatchResult {
+            ensure!(Self::can_auto_register(&who), Error::<T>::AlreadyRegistered);
+            Self::do_register(who, pk)
+        }
+
         /// Register the caller's Falcon-512 public key.
         ///
         /// Origin must be signed in bootstrap mode (the enclosing tx signature already
@@ -95,18 +157,9 @@ pub mod pallet {
         #[pallet::weight(Weight::from_parts(10_000, 0))]
         pub fn register_key(origin: OriginFor<T>, pk: FalconPublic) -> DispatchResult {
             let who = ensure_signed(origin)?;
-            ensure!(!Keys::<T>::contains_key(&who), Error::<T>::AlreadyRegistered);
-
-            // Verify the pk's hash matches the signer's account id.
-            let pk_hash = falcon_crypto::pk_hash(&pk.0);
-            let account_bytes = who.encode();
-            ensure!(pk_hash.as_slice() == account_bytes.as_slice(), Error::<T>::KeyMismatch);
-
-            T::Currency::reserve(&who, T::KeyDeposit::get())
-                .map_err(|_| Error::<T>::InsufficientBalance)?;
-
-            Keys::<T>::insert(&who, pk);
-            Self::deposit_event(Event::KeyRegistered { who });
+            Self::do_register(who.clone(), pk)?;
+            // An explicit registration re-enables auto-registration.
+            AutoRegisterOptOut::<T>::remove(&who);
             Ok(())
         }
 
@@ -118,7 +171,16 @@ pub mod pallet {
             ensure!(Keys::<T>::contains_key(&who), Error::<T>::NotRegistered);
 
             Keys::<T>::remove(&who);
-            T::Currency::unreserve(&who, T::KeyDeposit::get());
+            if let Some(deposit) = KeyDeposits::<T>::take(&who) {
+                // BestEffort: a deposit that was slashed must not make the key undeletable.
+                let _ = T::Currency::release(
+                    &HoldReason::FalconKey.into(),
+                    &who,
+                    deposit,
+                    Precision::BestEffort,
+                );
+            }
+            AutoRegisterOptOut::<T>::insert(&who, ());
             Self::deposit_event(Event::KeyDeregistered { who });
             Ok(())
         }
