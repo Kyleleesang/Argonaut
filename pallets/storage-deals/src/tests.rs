@@ -323,6 +323,47 @@ fn fault_to_lost_when_survivors_below_k() {
         <StorageDeals as DealFaultHandler<u64, u128>>::on_shard_faulted(0, 1, &2, 0);
         assert_eq!(StorageDeals::deals(0).unwrap().state, DealState::Lost);
         System::assert_has_event(Event::DealLost { deal_id: 0 }.into());
+        assert_eq!(StorageDeals::deals(0).unwrap().lost_epoch, 1);
+    });
+}
+
+#[test]
+fn lost_deal_caps_vesting_and_closes_early() {
+    new_test_ext().execute_with(|| {
+        Balances::make_free_balance_be(&CLIENT, 100_000);
+        for p in 1..=3u64 {
+            register_provider(p, 2_000);
+        }
+        assert_ok!(StorageDeals::create_deal(RuntimeOrigin::signed(CLIENT), make_params(2, 3, 100, 20)));
+        for (p, idx) in [(1u64, 0u16), (2, 1), (3, 2)] {
+            assert_ok!(StorageDeals::accept_shard(RuntimeOrigin::signed(p), 0, idx));
+        }
+        go_to_epoch(1);
+        activate(1, 0, 0, 0);
+        activate(2, 0, 1, 0);
+        activate(3, 0, 2, 0); // start 1, end 21
+
+        go_to_epoch(4);
+        <StorageDeals as DealFaultHandler<u64, u128>>::on_shard_faulted(0, 0, &1, 0);
+        <StorageDeals as DealFaultHandler<u64, u128>>::on_shard_faulted(0, 1, &2, 0);
+        let d = StorageDeals::deals(0).unwrap();
+        assert_eq!((d.state, d.lost_epoch), (DealState::Lost, 4));
+
+        // Survivor (shard 2) is paid only through lost_epoch - 1 = 3: epochs 2,3.
+        go_to_epoch(10);
+        let before = Balances::free_balance(3);
+        assert_ok!(StorageDeals::claim_earnings(RuntimeOrigin::signed(3), 0, 2));
+        assert_eq!(Balances::free_balance(3), before + 200);
+
+        // Closable at lost_epoch + grace (4 + 8 = 12) -> epoch 13, long before end+grace.
+        go_to_epoch(12);
+        assert_noop!(
+            StorageDeals::close_deal(RuntimeOrigin::signed(CLIENT), 0),
+            Error::<Test>::TooEarly
+        );
+        go_to_epoch(13);
+        assert_ok!(StorageDeals::close_deal(RuntimeOrigin::signed(CLIENT), 0));
+        assert_eq!(Balances::reserved_balance(CLIENT), 0);
     });
 }
 

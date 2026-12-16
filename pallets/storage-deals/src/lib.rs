@@ -111,6 +111,9 @@ pub mod pallet {
         pub repair_pot: Balance,
         pub activated_count: u16,
         pub faulted_count: u16,
+        /// Epoch the deal went `Lost` (survivors `< k`); `0` = not lost. Vesting to
+        /// survivors stops at `lost_epoch - 1` (no challenges are possible anymore).
+        pub lost_epoch: EpochIndex,
     }
 
     #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Clone, PartialEq, Eq, Debug)]
@@ -240,6 +243,7 @@ pub mod pallet {
                     repair_pot: Zero::zero(),
                     activated_count: 0,
                     faulted_count: 0,
+                    lost_epoch: 0,
                 },
             );
             Self::deposit_event(Event::DealCreated { deal_id, client });
@@ -559,7 +563,8 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Permissionlessly close a deal past its grace window; refunds the
+        /// Permissionlessly close a deal past its grace window (`end_epoch + grace`,
+        /// or `lost_epoch + grace` for a `Lost` deal); refunds the
         /// remaining escrow to the client (unclaimed earnings are forfeited).
         #[pallet::call_index(7)]
         #[pallet::weight(Weight::from_parts(10_000, 0))]
@@ -571,8 +576,15 @@ pub mod pallet {
                 Error::<T>::WrongState
             );
             let current = T::Epochs::current_epoch();
+            // A Lost deal can no longer be challenged, so it closes `CloseGrace`
+            // epochs after it was lost (or after its end, if that comes first).
+            let close_from = if deal.state == DealState::Lost && deal.lost_epoch > 0 {
+                deal.lost_epoch.min(deal.end_epoch)
+            } else {
+                deal.end_epoch
+            };
             ensure!(
-                current > deal.end_epoch.saturating_add(T::CloseGraceEpochs::get()),
+                current > close_from.saturating_add(T::CloseGraceEpochs::get()),
                 Error::<T>::TooEarly
             );
             let per = Self::per_shard_escrow(&deal.params)?;
@@ -610,6 +622,9 @@ pub mod pallet {
             current: EpochIndex,
         ) -> EpochIndex {
             let mut upper = current.saturating_sub(1).min(deal.end_epoch);
+            if deal.state == DealState::Lost && deal.lost_epoch > 0 {
+                upper = upper.min(deal.lost_epoch.saturating_sub(1));
+            }
             if a.state == ShardState::Faulted {
                 upper = upper.min(a.fault_epoch.saturating_sub(1));
             }
@@ -689,6 +704,9 @@ pub mod pallet {
                 });
                 let survivors = (deal.params.n as u16).saturating_sub(deal.faulted_count);
                 if survivors < deal.params.k as u16 {
+                    if was != DealState::Lost {
+                        deal.lost_epoch = current;
+                    }
                     deal.state = DealState::Lost;
                     Some(Event::DealLost { deal_id })
                 } else if was == DealState::Active {
