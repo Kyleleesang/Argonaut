@@ -307,6 +307,17 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
 // (node/src/bridge.rs) imports every Substrate block already finalized --
 // there's no separate finality gadget to configure.
 fn testnet_genesis(root_key: AccountId, endowed_accounts: Vec<AccountId>) -> serde_json::Value {
+    // W-2 follow-up: a `dev-signatures` build also verifies sr25519, and its
+    // tooling (`examples/submit_transfer.rs`) signs as sr25519 //Alice, so
+    // fund the sr25519 Alice/Bob accounts as well in that build only. The
+    // default (Falcon-only) build never endows an account it can't verify.
+    #[cfg(feature = "dev-signatures")]
+    let endowed_accounts = {
+        let mut a = endowed_accounts;
+        a.push(get_account_id_from_seed::<sp_core::sr25519::Public>("Alice"));
+        a.push(get_account_id_from_seed::<sp_core::sr25519::Public>("Bob"));
+        a
+    };
     serde_json::json!({
         "balances": {
             "balances": endowed_accounts.iter()
@@ -333,7 +344,7 @@ mod tests {
         let patch = testnet_genesis(alice.clone(), vec![alice.clone(), dev_account("Bob")]);
         assert_eq!(patch["sudo"]["key"], serde_json::to_value(Some(alice.clone())).unwrap());
         let balances = patch["balances"]["balances"].as_array().unwrap();
-        assert_eq!(balances.len(), 2);
+        assert_eq!(balances.len(), if cfg!(feature = "dev-signatures") { 4 } else { 2 });
         assert_eq!(balances[0][0], serde_json::to_value(&alice).unwrap());
     }
 

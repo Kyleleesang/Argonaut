@@ -199,12 +199,24 @@ pub fn new_full<N: sc_network::NetworkBackend<Block, <Block as sp_runtime::trait
     // registered alongside the main chain's sync protocol. Config construction
     // must happen before `build_network` consumes `net_config` by value below.
     //
+    // D-5: strict parse -- a missing or malformed consensus property is a
+    // hard error here, not a silent fall back to the default.
+    let prism_chain_spec_params =
+        crate::chain_spec::prism_params_from_properties_strict(&config.chain_spec.properties())
+            .map_err(ServiceError::Other)?;
+    // D-5: fail fast on out-of-range consensus params (see
+    // `chain_spec::validate_prism_params`).
+    crate::chain_spec::validate_prism_params(&prism_chain_spec_params).map_err(ServiceError::Other)?;
+    if prism_prune {
+        crate::chain_spec::validate_k_prune(prism_k_prune, &prism_chain_spec_params)
+            .map_err(ServiceError::Other)?;
+    }
+
     // D-5: protocol names carry the genesis hash and a hash of the chain-spec
     // consensus params, so nodes with a different spec/params can't connect.
-    // (Params are re-parsed here only because registration precedes the
-    // validated parse further down; the parse is pure.)
+    // Uses the same strictly-parsed, validated params as the rest of the node.
     let prism_protocol_names = {
-        let p = crate::chain_spec::prism_params_from_properties(&config.chain_spec.properties());
+        let p = &prism_chain_spec_params;
         PrismProtocolNames::new(
             client.info().genesis_hash,
             &consensus_params_hash(
@@ -271,18 +283,8 @@ pub fn new_full<N: sc_network::NetworkBackend<Block, <Block as sp_runtime::trait
     // hash is a natural per-network-unique anchor already agreed on by
     // every node (it's baked into the chain spec), so no separate
     // Prism-specific genesis config is needed.
-    // D-5: strict parse -- a missing or malformed consensus property is a
-    // hard error here, not a silent fall back to the default.
-    let prism_chain_spec_params =
-        crate::chain_spec::prism_params_from_properties_strict(&config.chain_spec.properties())
-            .map_err(ServiceError::Other)?;
-    // D-5: fail fast on out-of-range consensus params (see
-    // `chain_spec::validate_prism_params`).
-    crate::chain_spec::validate_prism_params(&prism_chain_spec_params).map_err(ServiceError::Other)?;
-    if prism_prune {
-        crate::chain_spec::validate_k_prune(prism_k_prune, &prism_chain_spec_params)
-            .map_err(ServiceError::Other)?;
-    }
+    // D-5: the strict parse and range validation now run before protocol
+    // registration (above), so `prism_chain_spec_params` is already validated.
     let prism_params = {
         let mut p = PrismParams::testnet();
         p.m_voter_chains = prism_chain_spec_params.m_voter_chains;

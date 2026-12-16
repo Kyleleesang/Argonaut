@@ -3,10 +3,16 @@
 //! This pallet owns epoch math and the per-epoch **beacon** (§D.6.1): at each
 //! epoch boundary `on_initialize` snapshots a delayed `frame_system` block hash.
 //! That block hash commits to the Prism leader digest (the digest is in the
-//! header and the chain never reorgs), so it is an unpredictable, un-grindable
-//! challenge seed — and it works identically on an Aura devnet, needing no
-//! bridge changes (deviation D.13.1 from §9.5's post-digest beacon, which the
-//! runtime cannot read).
+//! header and the chain never reorgs), so other parties can't predict it in
+//! advance — and it works identically on an Aura devnet, needing no bridge
+//! changes (deviation D.13.1 from §9.5's post-digest beacon, which the runtime
+//! cannot read).
+//!
+//! S-11: it is **not** un-grindable. The leader miner knows the digest (and so
+//! the beacon) before publishing and can withhold or re-mine a level to pick a
+//! favourable seed. That is acceptable for challenge sampling at current deal
+//! values, but the beacon must never be used as general-purpose randomness.
+//! If deal value grows, replace it with an unbiasable beacon (VDF or drand).
 //!
 //! Providers `submit_proof` for challenged shard-epochs; anyone may
 //! `report_missed` a lapsed challenge. Slashes are proportional to the assignment:

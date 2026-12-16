@@ -310,6 +310,7 @@ Two protocols on `sc-network`:
 Per the paper §4.2 with a deliberately small start:
 - `m = 100` voter chains (paper simulates 1000; 100 keeps early devnets debuggable — make it a chain-spec constant, plan a network restart to raise it).
 - Round/delay target `D ≈ 1 s`; per-tree mining rate `f_v = 0.1 blocks/s` (1 block/10 s per tree, matching the paper's simulation); `f_p = f_v`.
+  - **As implemented (2026-12):** the code differs. `target_interval_ms = 1000` is the *combined* block interval across all `m + 2` trees, and the split is equal (`f_v = f_t = f_p = 1/(m+2)`, `primitives/prism/src/lib.rs`), so each tree mines about one block per 102 s at `m = 100`, not one per 10 s. Review item D-6 ([PHASE2_DECISIONS.md](./PHASE2_DECISIONS.md) B4) proposes making the split a genesis parameter.
 - `B_t` (tx block size): 32 KB to start. `B_v`, `B_p`: reference-only, naturally < 2 KB.
 - Confirmation `ε = e^-20` equivalent depth parameters; expose `--prism-epsilon` for testing.
 
