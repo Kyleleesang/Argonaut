@@ -299,8 +299,10 @@ fn fault_then_repair_returns_active() {
         assert_eq!(deal.state, DealState::Active);
         assert_eq!(deal.faulted_count, 0);
         // Activation alone pays nothing: the pot is now vesting over M = 4 proofs.
+        // It only returns the S-4 accept bond reserved at `accept_shard`.
         assert_eq!(deal.repair_pot, 0);
-        assert_eq!(Balances::free_balance(4), before);
+        assert_eq!(Balances::free_balance(4), before + AcceptBondAmt::get());
+        let before = before + AcceptBondAmt::get();
         for i in 1..=4u128 {
             <StorageDeals as DealFaultHandler<u64, u128>>::on_proof_accepted(0, 0);
             assert_eq!(Balances::free_balance(4), before + 125 * i);
@@ -390,8 +392,9 @@ fn fault_to_lost_when_survivors_below_k() {
 fn lost_deal_caps_vesting_and_closes_early() {
     new_test_ext().execute_with(|| {
         Balances::make_free_balance_be(&CLIENT, 100_000);
+        // 20 epochs × 100 = 2_000 escrow per shard; the 2× stake rule needs 4_000.
         for p in 1..=3u64 {
-            register_provider(p, 2_000);
+            register_provider(p, 4_000);
         }
         assert_ok!(StorageDeals::create_deal(RuntimeOrigin::signed(CLIENT), make_params(2, 3, 100, 20)));
         for (p, idx) in [(1u64, 0u16), (2, 1), (3, 2)] {
