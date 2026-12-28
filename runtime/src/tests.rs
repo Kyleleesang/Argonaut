@@ -155,7 +155,17 @@ fn bootstrap_mode_verifies_authorizes_and_auto_registers() {
     new_test_ext().execute_with(|| {
         let (sign_key, vrfy_key) = keypair(20);
         let account = AccountId::from(blake3_hash(&vrfy_key));
-        Balances::make_free_balance_be(&account, 10_000);
+        // W-3: auto-registration needs deposit + fee on top of ED. With
+        // IdentityFee the base fee alone is ~1e8, so fund from the real fee.
+        let fee = pallet_transaction_payment::Pallet::<crate::Runtime>::compute_fee(
+            0,
+            &DispatchInfo::default(),
+            0,
+        );
+        Balances::make_free_balance_be(
+            &account,
+            crate::EXISTENTIAL_DEPOSIT + crate::FALCON_KEY_DEPOSIT + fee,
+        );
         assert!(FalconRegistry::keys(&account).is_none(), "not registered yet");
 
         let call = remark_call();
