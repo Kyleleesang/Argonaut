@@ -122,6 +122,7 @@ fn settle_rejects_non_monotone_voucher() {
     new_test_ext().execute_with(|| {
         let (from, sk, pk) = client(4);
         Balances::make_free_balance_be(&from, 10_000);
+        fund_provider();
         assert_ok!(PaymentChannels::open(RuntimeOrigin::signed(from.clone()), provider(), 1_000, 50));
         let v1 = Voucher { channel_id: 0, cumulative: 300 };
         assert_ok!(PaymentChannels::settle(
