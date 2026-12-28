@@ -43,6 +43,7 @@ pub use epoch_bits::{EpochBits, EPOCH_BITS_SPAN};
 
 #[frame_support::pallet]
 pub mod pallet {
+    use crate::{EpochBits, EPOCH_BITS_SPAN};
     use argonaut_primitives_storage::{
         bao_proof, challenged_chunk,
         interfaces::{
