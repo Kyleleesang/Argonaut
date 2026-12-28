@@ -269,10 +269,11 @@ pub fn decide_build(
 /// the same scope `advance` runs in, exactly what `prune`'s
 /// `ledger_confirmed_level` parameter needs, keeping `prism-chain` itself
 /// free of any `prism-ledger` dependency (same crate-boundary discipline
-/// AF-2 established). Only runs on the 5s fallback tick, not on every
-/// notify-driven wakeup (which can fire once per confirmed level) -- pruning
-/// is cheap but not free, and there's no benefit to running it more often
-/// than every few seconds.
+/// AF-2 established). Runs at most once per `PRUNE_INTERVAL`, measured from
+/// the last prune rather than tied to the fallback tick: the notify fires on
+/// every accepted block that may confirm (several per second with two
+/// miners), and each wakeup restarts the 5s sleep, so gating on the tick
+/// meant pruning never ran on a busy network.
 pub async fn run_prism_bridge(
     client: Arc<FullClient>,
     block_import: Arc<FullClient>,
@@ -293,12 +294,14 @@ pub async fn run_prism_bridge(
     // O-3: one-shot signal (for the live acceptance script) that pruning has
     // actually had something to prune, not merely that the pass ran.
     let mut prune_announced = false;
+    const PRUNE_INTERVAL: Duration = Duration::from_secs(5);
+    let mut last_prune = std::time::Instant::now();
 
     loop {
-        let woke_by_fallback_tick = tokio::select! {
-            _ = confirmation_notify.notified() => false,
-            _ = tokio::time::sleep(Duration::from_secs(5)) => true,
-        };
+        tokio::select! {
+            _ = confirmation_notify.notified() => {},
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+        }
 
         let confirmed = {
             let chain = prism_chain.lock().expect("PrismChain mutex poisoned");
@@ -335,7 +338,8 @@ pub async fn run_prism_bridge(
             }
         }
 
-        if prune_enabled && woke_by_fallback_tick {
+        if prune_enabled && last_prune.elapsed() >= PRUNE_INTERVAL {
+            last_prune = std::time::Instant::now();
             let mut chain = prism_chain.lock().expect("PrismChain mutex poisoned");
             chain.prune(k_prune, ledger.confirmed_tip());
             if !prune_announced && chain.voter_tips.iter().any(|(_, depth)| *depth > k_prune) {
