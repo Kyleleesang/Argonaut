@@ -116,39 +116,6 @@ pub mod pallet {
 
     #[pallet::call]
     impl<T: Config> Pallet<T> {
-        /// Shared registration path: checks the key matches the account, holds
-        /// the current `KeyDeposit` and records the amount held.
-        fn do_register(who: T::AccountId, pk: FalconPublic) -> DispatchResult {
-            ensure!(!Keys::<T>::contains_key(&who), Error::<T>::AlreadyRegistered);
-
-            // Verify the pk's hash matches the signer's account id.
-            let key_hash = pk_hash(&pk.0);
-            let account_bytes = who.encode();
-            ensure!(key_hash.as_slice() == account_bytes.as_slice(), Error::<T>::KeyMismatch);
-
-            let deposit = T::KeyDeposit::get();
-            T::Currency::hold(&HoldReason::FalconKey.into(), &who, deposit)
-                .map_err(|_| Error::<T>::InsufficientBalance)?;
-
-            Keys::<T>::insert(&who, pk);
-            KeyDeposits::<T>::insert(&who, deposit);
-            Self::deposit_event(Event::KeyRegistered { who });
-            Ok(())
-        }
-
-        /// Whether `who` may be auto-registered by a bootstrap-mode transaction:
-        /// not yet registered and has not deliberately deregistered (W-3).
-        pub fn can_auto_register(who: &T::AccountId) -> bool {
-            !Keys::<T>::contains_key(who) && !AutoRegisterOptOut::<T>::contains_key(who)
-        }
-
-        /// Best-effort registration used by the runtime's `CheckFalconSignature`
-        /// extension. Does not clear the opt-out flag; refuses opted-out accounts.
-        pub fn auto_register(who: T::AccountId, pk: FalconPublic) -> DispatchResult {
-            ensure!(Self::can_auto_register(&who), Error::<T>::AlreadyRegistered);
-            Self::do_register(who, pk)
-        }
-
         /// Register the caller's Falcon-512 public key.
         ///
         /// Origin must be signed in bootstrap mode (the enclosing tx signature already
@@ -187,6 +154,39 @@ pub mod pallet {
     }
 
     impl<T: Config> Pallet<T> {
+        /// Shared registration path: checks the key matches the account, holds
+        /// the current `KeyDeposit` and records the amount held.
+        fn do_register(who: T::AccountId, pk: FalconPublic) -> DispatchResult {
+            ensure!(!Keys::<T>::contains_key(&who), Error::<T>::AlreadyRegistered);
+
+            // Verify the pk's hash matches the signer's account id.
+            let key_hash = pk_hash(&pk.0);
+            let account_bytes = who.encode();
+            ensure!(key_hash.as_slice() == account_bytes.as_slice(), Error::<T>::KeyMismatch);
+
+            let deposit = T::KeyDeposit::get();
+            T::Currency::hold(&HoldReason::FalconKey.into(), &who, deposit)
+                .map_err(|_| Error::<T>::InsufficientBalance)?;
+
+            Keys::<T>::insert(&who, pk);
+            KeyDeposits::<T>::insert(&who, deposit);
+            Self::deposit_event(Event::KeyRegistered { who });
+            Ok(())
+        }
+
+        /// Whether `who` may be auto-registered by a bootstrap-mode transaction:
+        /// not yet registered and has not deliberately deregistered (W-3).
+        pub fn can_auto_register(who: &T::AccountId) -> bool {
+            !Keys::<T>::contains_key(who) && !AutoRegisterOptOut::<T>::contains_key(who)
+        }
+
+        /// Best-effort registration used by the runtime's `CheckFalconSignature`
+        /// extension. Does not clear the opt-out flag; refuses opted-out accounts.
+        pub fn auto_register(who: T::AccountId, pk: FalconPublic) -> DispatchResult {
+            ensure!(Self::can_auto_register(&who), Error::<T>::AlreadyRegistered);
+            Self::do_register(who, pk)
+        }
+
         /// Look up a registered public key by account id.
         ///
         /// Called by `CheckFalconSignature` TransactionExtension to resolve
