@@ -435,7 +435,7 @@ fn proof_context_reflects_state() {
         assert_ok!(StorageDeals::create_deal(RuntimeOrigin::signed(CLIENT), params));
         assert_ok!(StorageDeals::accept_shard(RuntimeOrigin::signed(1), 0, 0));
         // Not yet activated / deal not Active → no context.
-        assert!(<StorageDeals as DealInspector<u64>>::proof_context(0, 0).is_none());
+        assert!(<StorageDeals as DealInspector<u64, u128>>::proof_context(0, 0).is_none());
     });
 }
 
