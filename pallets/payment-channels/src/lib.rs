@@ -126,6 +126,11 @@ pub mod pallet {
         GraceNotElapsed,
         /// The channel's deposit is already fully paid out.
         NothingToSettle,
+        /// Something is owed but the transfer out of the payer's reserve moved
+        /// nothing: the payee account does not exist, or the payer's reserved
+        /// balance is short of what the channel is owed (the reserve is shared
+        /// with other pallets). State is unchanged; retry later.
+        NothingPaid,
     }
 
     #[pallet::call]
@@ -170,7 +175,8 @@ pub mod pallet {
         /// A voucher above the deposit is not an error: it pays out the remaining
         /// deposit (`NothingToSettle` once that is exhausted). `claimed` advances only
         /// by what was actually paid, so a short payment can be retried with the same
-        /// voucher.
+        /// voucher. A settle that would pay nothing at all fails with `NothingPaid`
+        /// instead of succeeding with `paid: 0`.
         #[pallet::call_index(1)]
         #[pallet::weight(Weight::from_parts(10_000, 0))]
         pub fn settle(
@@ -219,6 +225,9 @@ pub mod pallet {
             )
             .unwrap_or(owed);
             let paid = owed.saturating_sub(remainder);
+            // Report a total failure instead of `Ok` with `paid: 0`. Nothing was
+            // moved, so failing the call changes no state.
+            ensure!(!paid.is_zero(), Error::<T>::NothingPaid);
             channel.claimed = channel.claimed.saturating_add(paid);
             Channels::<T>::insert(channel_id, channel);
             Self::deposit_event(Event::ChannelSettled { channel_id, paid });

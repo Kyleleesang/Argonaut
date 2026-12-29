@@ -148,6 +148,41 @@ fn settle_rejects_non_monotone_voucher() {
 }
 
 #[test]
+fn settle_that_moves_nothing_fails_with_nothing_paid() {
+    new_test_ext().execute_with(|| {
+        let (from, sk, pk) = client(5);
+        Balances::make_free_balance_be(&from, 10_000);
+        // Deliberately no fund_provider(): the payee account does not exist,
+        // so `repatriate_reserved` cannot move anything into it.
+        assert_ok!(PaymentChannels::open(RuntimeOrigin::signed(from.clone()), provider(), 1_000, 50));
+        let v = Voucher { channel_id: 0, cumulative: 300 };
+        assert_noop!(
+            PaymentChannels::settle(
+                RuntimeOrigin::signed(provider()),
+                0,
+                v.clone(),
+                voucher_sig(&sk, &v),
+                Some(pk.clone()),
+            ),
+            Error::<Test>::NothingPaid
+        );
+        assert_eq!(PaymentChannels::channels(0).unwrap().claimed, 0);
+        assert_eq!(Balances::reserved_balance(&from), 1_000);
+
+        // Once the payee exists, the same voucher settles normally.
+        fund_provider();
+        assert_ok!(PaymentChannels::settle(
+            RuntimeOrigin::signed(provider()),
+            0,
+            v.clone(),
+            voucher_sig(&sk, &v),
+            Some(pk),
+        ));
+        assert_eq!(Balances::free_balance(&provider()), PROVIDER_INIT + 300);
+    });
+}
+
+#[test]
 fn settle_rejects_bad_signature() {
     new_test_ext().execute_with(|| {
         let (from, _sk, pk) = client(5);
