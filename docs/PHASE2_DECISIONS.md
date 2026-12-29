@@ -1,10 +1,54 @@
 # Phase 2 — owner decisions brief
 
-**Status: AWAITING OWNER (written 2026-12-15; tradeoffs added 2026-12-29).** This brief covers the **DECISION** items in [DESIGN_REVIEW_2026-09_SPEC.md](./DESIGN_REVIEW_2026-09_SPEC.md). Each one changes the block header, genesis, the safety math, or the signing wire format, so none of them can be implemented until you choose. All other items in the review can be done without your input.
+**Status: PARTLY DECIDED (written 2026-12-15; tradeoffs, owner decisions, corrections and deep analyses added 2026-12-29).** The owner's decisions, the questions still open, and corrections to this brief come first. The deep analyses and the cross-decision conflict check are in [`phase2/`](./phase2/). This brief covers the **DECISION** items in [DESIGN_REVIEW_2026-09_SPEC.md](./DESIGN_REVIEW_2026-09_SPEC.md). Each one changes the block header, genesis, the safety math, or the signing wire format, so none of them can be implemented until you choose. All other items in the review can be done without your input.
 
 Answer each question by ticking a box or writing a value. One line per question is enough. Each recommendation is the reviewer's default; if you accept every default, write "accept all defaults" at the top. Every question has a **Tradeoffs** list: what each option costs and what it buys. Numbers marked "≈" are back-of-envelope estimates from today's parameters, not measurements.
 
-The items fall into four packets. **The items within a packet must be implemented together**, because each packet is one breaking change and one genesis reset. A reset is free now, but after E0 it won't be.
+## Owner decisions (2026-12-29)
+
+There are deep analyses for A1, B3, C1, C2 and D1a, plus a conflict check across all the decisions, in [`phase2/`](./phase2/). "CC n" refers to item n of [`phase2/CONFLICT_CHECK.md`](./phase2/CONFLICT_CHECK.md). Rows marked ⚠ are affected by a finding there.
+
+| Question | Decision | Status after the deep analyses |
+|---|---|---|
+| A1 header `version` + payout | **PENDING** | [Analysis](./phase2/A1_PAYOUT_COMMITMENT.md). The two options are equally post-quantum, and neither has a hard conflict with your other choices. Recommendation: option 1, a tagged `Payout::Account(AccountId)`, so a `Payout::Commitment` variant can be added later through A4. Record "committed payout" as a future item. |
+| A2 which blocks earn rewards | **Option 1**: all three types; fees to the transaction-block miner | ⚠ The fee destination contradicts the E spec (E1, E2.4, E.10). Paying 100% of a congestion-scaled fee to the block's includer also lets miners raise everyone's fees at no cost to themselves. **The fee destination must be decided before Packet A** (CC 1). The voter-block credit set must be made deterministic (CC 2). |
+| A3 emission | **Option 1**: `RewardPerLevel` constant now, amount at E0 | Choose the amount together with the existential deposit (CC 16). |
+| A4 consensus upgrade path | **Option 1**: header version + rules schedule + runtime-API constants + E5 runbook | Activation must be enforced when blocks enter the DAG, so every block type needs a level that can be checked (A1 §6, CC 9). |
+| B1 stage-1 rule | **Option A**: the paper's rule | ⚠ **Re-confirm.** It was decided on a premise this brief got wrong (Correction 1). Stage-1 is the normal path, so typical confirmation is ≈48–63 min at devnet pace. |
+| B2a ε per level | **1e-6** | Recorded as a devnet and early-testnet value, to be re-decided at E0 (CC 7). |
+| B2b independent math review | **Yes**, before mainnet | Scope widened to cover the stage-1 k derivation, the lead cap's ≈40% limit and the low-pinning effect (CC 3, 7). |
+| B3a `MAX_STEP` | **10 × expected level interval** | Kept, with clarifications: a new per-network *target level interval* is set next to the difficulty shift. Revisit if mainnet launches without a retarget ([B3 §2](./phase2/B3_TIMESTAMP_BOUNDS.md)). |
+| B3b median-time-past | Yes, last 11 leaders (as accepted) | ⚠ **RE-DECIDE.** The accepted lower bound has no effect (Correction 3). The choices are (ii) a median-anchored lead cap with MAX_LEAD = 80 × the target level interval (recommended), or (iv) no median rule at all (B3 §3). |
+| B3c future-drift gossip rule | **PENDING** | [Analysis](./phase2/B3_TIMESTAMP_BOUNDS.md) §4. Recommendation: 120 s, on proposer blocks only. Blocks too far ahead are held and re-checked rather than dropped, it is never a validity rule, the value is a fixed default, and nodes get a clock-health warning. D2's safety delays depend on it (CC 4). |
+| B4 block-type split | **Option 1**: genesis params; devnet starts at f_t 50% / f_p 1% / f_v 49% | ⚠ **Re-confirm** in light of Correction 1: halving the voter share doubles confirmation latency. Size the per-block limits for the tail of a level, not the mean (CC 8). |
+| C1 key rotation | **Leaning option 1**, PENDING | [Analysis](./phase2/C1_KEY_ROTATION.md). Recommendation: option 1 with **delayed** rotation (announce, wait, execute; the current key can cancel), plus one creation-key rule that closes four old-key paths. About 23–35 engineer-days. Three contradictions with C2 need resolving (CC 5). |
+| C2 signature coverage | **Leaning option 1**, PENDING | [Analysis](./phase2/C2_SIGNED_MESSAGE_FORMAT.md). Recommendation: option 1 with a separate `network_id`, a format version, vouchers that "bind, don't carry" their context, and typed-only signing APIs. Three contradictions with C1 need resolving (CC 5). |
+| D1a keyed storage transform (S-1) | **DEFERRED** | [Analysis](./phase2/D1A_STORAGE_TRANSFORM.md). No conflicts. Its on-chain follow-ups, above all the per-deal salt in `DealParams`, must be decided by E0. See [Deferred items](#deferred-items-notes-for-future-development-plans). |
+| D1b who repairs | **Option 1** (client-run) for now; **revisit** in future development plans | See [Deferred items](#deferred-items-notes-for-future-development-plans). |
+| D2 one clock | **Option 1**: hybrid (timestamps for user delays, blocks for storage) | ⚠ Safety delays need B3c (or the lead cap) plus a minimum count of confirmed levels (CC 4). Stock FRAME pallets count blocks, and `DAYS` assumes 6 s blocks (CC 12). |
+| D3 light clients | **Option 1**: trusted full node through mainnet v1 | Adds wallet requirements: pin the network id, and watch for rotations through more than one node (CC 17). |
+
+## Corrections to this brief (2026-12-29)
+
+The deep analyses found statements in this brief that were wrong or overstated. The original text is left in place below, marked *(corrected; see Corrections)*. Re-check any decision that rested on one of them.
+
+1. **Stage-2 is not the fast path.** B1, B2, B4 and "If you accept all defaults" all said stage-2 carries typical confirmations. It does not. With the real derived margin at m = 100, stage-2 confirms nothing below about 400-deep votes, so it is an eventual safety backstop, not a latency win (`client/prism-ledger/src/confirmation.rs:89-100`, `client/prism-ledger/src/lib.rs:173-177`). Under B1(A), stage-1 is therefore the normal path for every level.
+
+   Stage-1 needs every one of the 100 voter chains to bury a vote k deep. Under B4, each chain grows by about 0.49 blocks per level. Confirming one level therefore takes:
+   - ≈125 levels at k = 42, which is ≈48 min at the localhost devnet's ≈23 s per level;
+   - ≈164 levels at k ≈ 58, which is ≈63 min.
+
+   B4's cut of the voter share from ≈98% to 49% doubles this on its own. ε's latency cost works through k, not through stage-2 (CC 7).
+2. **The value of k.** This brief's 35–45 matches Nakamoto's approximate double-spend formula, which gives k ≈ 42 for ε/m = 1e-8 at β = 0.25. The exact formula (Grunspan and Pérez-Marco, arXiv 1702.02867) needs k ≈ 58 (CC 7).
+3. **B3b's median-time-past lower bound has no effect here.** The bridge already ratchets chain time forward: `max(leader_ts, prev + MinimumPeriod)` (`node/src/bridge.rs:412-413`). The median of the last 11 chain timestamps is always below `prev + MinimumPeriod`, so the bound never binds. A median is useful only as the anchor of a lead cap, which is a different rule (CC 3, B3 §3).
+4. **`MinimumPeriod` is 3 s.** It is left over from the node template's 6 s slot (`runtime/src/lib.rs:118-119`, `:192`), and it makes chain time run fast whenever leaders are mined faster than one per 3 s. B3 recommends setting it to 1 ms in the same reset (B3 §1.5).
+5. **D1a needs no genesis reset.** The transform is client-only, and v1 deals keep working. Packet D's "one breaking change and one genesis reset" framing, and the D1 lines below, overstated this. Any Packet D reset comes from the D-8 and D-9 constants, or from optional `DealParams` fields such as the per-deal salt (D1a §3.8).
+6. **Deferring C1 is less final than this brief said.** Rotation can be added after E0 with `set_code` plus a storage migration. The real cost of deferring is a breaking wire change on a live network and ecosystem lock-in (C1 §7).
+7. **FIPS 206 has no published draft** as of 2026-12-29; NIST's draft URL returns 404. Read strictly, E rule 9 now means no value-bearing mainnet before about 2028 (C1 §5).
+8. **A2's "fees to the transaction-block miner" contradicts the E spec.** E1 keeps fees burning, E2.4 sends 80% to the treasury and burns 20%, and E.10 leaves rewards to an "Implementation F" (CC 1).
+9. **The re-wrap attack is cheap for the victim today:** ≈0.04% more fee and about twice the block space. It becomes dangerous only once C1 lands (C2 §2.1).
+
+The items fall into four packets. **The items within a packet must be implemented together**, because each packet is one breaking change and one genesis reset. A reset is free now, but after E0 it won't be. *(Corrected 2026-12-29 for Packet D: S-1 is a client format change, not a reset; see Correction 5.)*
 
 | Packet | Items | Breaks | Blocks |
 |---|---|---|---|
@@ -60,13 +104,13 @@ Today the header has no version field and no coinbase. Adding a field later chan
 
 ### B1 (D-1). Stage-1 confirmation rule
 Today, all m voter chains must vote for the *same* proposer. Two honest miners who see different proposers first split the votes, and the ledger halts. This is most likely the old B-9 "two miners never confirm".
-- [ ] **(A) The paper's rule (recommended).** Every chain has *a* k-deep vote on the level, and the leader is the most-voted proposer. k becomes a per-chain depth for ε/m, about 35–45 at β = 0.25 instead of 6. This rule has a published proof (Prism §4.1, Alg. 2). Stage-2 remains the fast path, so typical latency comes from stage-2, not from k.
+- [ ] **(A) The paper's rule (recommended).** Every chain has *a* k-deep vote on the level, and the leader is the most-voted proposer. k becomes a per-chain depth for ε/m, about 35–45 at β = 0.25 instead of 6. This rule has a published proof (Prism §4.1, Alg. 2). Stage-2 remains the fast path, so typical latency comes from stage-2, not from k. *(Corrected 2026-12-29: stage-1 is the normal path; see Corrections 1 and 2.)*
 - [ ] **(B) Middle rule.** Confirm P when its k-deep votes exceed every rival vote plus the chains without a k-deep vote. This keeps confirmation faster than (A), but it has no proof yet and needs an independent math review before it can ship.
 
 Note: on 2026-12-28 the batch's live run kept two miners confirming 113 levels in a row, but that ran on one machine, where proposers propagate in milliseconds and forks are rare. On a real network with real latency, the review estimates ≈80% of honest forks land in the band that halts today.
 
 **Tradeoffs:**
-- *(A) Paper's rule:* removes the halt and has a published safety proof. Cost: stage-1 needs each chain about 35–45 deep instead of 6, so the slow path takes ≈6–7× as many voter blocks per chain. Stage-2 still handles typical confirmations, so this mostly hits worst-case latency. `k_prune` must be ≥ k_deep, so pruning nodes keep ≈6–7× more voter history (memory and disk), and the devnet scripts' `K_PRUNE=6` default has to rise. Ties between equally voted proposers need a deterministic tie-break, such as the lowest hash.
+- *(A) Paper's rule:* removes the halt and has a published safety proof. Cost: stage-1 needs each chain about 35–45 deep instead of 6, so the slow path takes ≈6–7× as many voter blocks per chain. Stage-2 still handles typical confirmations, so this mostly hits worst-case latency. *(Corrected 2026-12-29: it hits typical latency; see Correction 1.)* `k_prune` must be ≥ k_deep, so pruning nodes keep ≈6–7× more voter history (memory and disk), and the devnet scripts' `K_PRUNE=6` default has to rise. Ties between equally voted proposers need a deterministic tie-break, such as the lowest hash.
 - *(B) Middle rule:* stage-1 stays faster than (A). Cost: no proof. It can't ship until an independent math review signs off, which costs time and money, and a flaw found later would be a consensus safety bug.
 
 ### B2 (D-2). Stage-2's ε budget
@@ -75,7 +119,7 @@ The fix itself is mechanical: a fixed geometric k-grid of about 10 values, rate-
 - An independent math review of `lower_bound_from_depths` and the `r′ = k/(2f̄_v)` substitution: [ ] yes, before mainnet (recommended) [ ] no
 
 **Tradeoffs:**
-- *1e-6:* keeps today's stage-2 speed. ε bounds the chance that an adversary holding β of the hash power reverts a level stage-2 confirmed. Cost: at one level every ≈20 s (≈1.5M levels a year), a 1e-6 per-level bound allows about 1–2 expected reverts a year against a β-adversary. That's acceptable for a devnet or early testnet and thin for a value-bearing mainnet.
+- *1e-6:* keeps today's stage-2 speed. *(Corrected 2026-12-29: ε's real latency cost works through stage-1's k; see Correction 1.)* ε bounds the chance that an adversary holding β of the hash power reverts a level stage-2 confirmed. Cost: at one level every ≈20 s (≈1.5M levels a year), a 1e-6 per-level bound allows about 1–2 expected reverts a year against a β-adversary. That's acceptable for a devnet or early testnet and thin for a value-bearing mainnet.
 - *1e-9:* about one revert per ≈700 years at the same rate. Cost: required margins grow roughly with log(1/ε), so stage-2 needs ≈1.5× deeper votes, and the fast path slows by about that much. The value can be tightened later, before mainnet, without changing the mechanism.
 - *Math review yes:* the reviewers already suspect the `r′` substitution. A wrong bound means the advertised safety number is fiction. Cost: an external reviewer's time and fee, plus lead time before mainnet. It doesn't block devnet work.
 - *Math review no:* saves that time and money. You carry the risk of unverified safety math into mainnet.
@@ -88,7 +132,7 @@ Today one leader can move chain time forward by years, permanently.
 
 **Tradeoffs:**
 - *MAX_STEP = 10× interval:* a malicious leader can push time forward by at most 10 intervals per level it leads, instead of years. Cost: after a real stall (an outage or a hash-rate drop), chain time catches up with wall-clock time only 10 intervals per level. A smaller value tightens the attack bound and slows catch-up. A larger value loosens the bound.
-- *Median-time-past (11):* stops a single leader dragging time backwards or pinning it, the way Bitcoin does. Cost: chain time trails real time slightly (the median of recent leaders), and there's a little more state to track.
+- *Median-time-past (11):* stops a single leader dragging time backwards or pinning it, the way Bitcoin does. *(Corrected 2026-12-29: the bridge's ratchet already does this, so the lower bound never binds; see Correction 3.)* Cost: chain time trails real time slightly (the median of recent leaders), and there's a little more state to track.
 - *120 s future-drift gossip rule:* far-future blocks get dropped before they spread. Cost: it depends on each node's local clock, so nodes need NTP, and a node with a bad clock rejects honest blocks. It must stay a relay/gossip rule, never a block-validity rule, or nodes with different clocks would disagree about consensus. Lower values reject more honest blocks from slightly skewed clocks.
 - *All three:* this is what makes chain time trustworthy enough for D2's user-facing delays (Vault, Keystone, P-6).
 
@@ -116,7 +160,7 @@ Today account = `blake3(fn-dsa 0.2 pk)` forever. There's no way to rotate a leak
   - scheme dispatch in `CheckFalconSignature`, plus versioned host functions;
   - after a rotation the account no longer equals `blake3(pk)`, so wallets and tools must look up the registry instead of deriving the address from the key, and bootstrap mode (inline pk) only works for accounts that were never rotated;
   - an attacker who steals the current key can rotate the owner out. Rotation alone doesn't add guardians or time delays; those would be extra work.
-- *Defer:* less work now. Cost: every account created before the change stays on fn-dsa 0.2 for good. After E0, migrating means new accounts and users moving their funds by hand.
+- *Defer:* less work now. Cost: every account created before the change stays on fn-dsa 0.2 for good. *(Corrected 2026-12-29: overstated; see Correction 6.)* After E0, migrating means new accounts and users moving their funds by hand.
 
 ### C2 (D-11). What the signature covers
 - [ ] **Recommended:** sign `blake3(DOMAIN ‖ genesis ‖ mode ‖ account ‖ implication)`, use fn-dsa `DomainContext` for off-chain objects, and add genesis and both parties to payment `Voucher`s. Ship this as one change together with C1 and W-4 (an Argonaut-owned payload format with golden vectors).
@@ -144,7 +188,7 @@ Today one Sybil operator can hold a single copy and pass every challenge for all
   - [ ] Both, starting with client-run
 
 **Tradeoffs:**
-- *Transform yes:* each provider's shard bytes are distinct, so a Sybil operator really has to store n copies to pass n shards' challenges. Providers also can't read the file without K_deal. ChaCha20's CPU cost is negligible. Cost: **the client must never lose K_deal**, because without it the shards can't be turned back into the file, so it needs a wallet backup story. The manifest version bump invalidates existing devnet deals.
+- *Transform yes:* each provider's shard bytes are distinct, so a Sybil operator really has to store n copies to pass n shards' challenges. Providers also can't read the file without K_deal. ChaCha20's CPU cost is negligible. Cost: **the client must never lose K_deal**, because without it the shards can't be turned back into the file, so it needs a wallet backup story. The manifest version bump invalidates existing devnet deals. *(Corrected 2026-12-29: it doesn't; see Correction 5.)*
 - *Client-run repair:* nothing is escrowed, and confidentiality stays with the client. Cost: a lost shard is repaired only while the client is online. A client away for long can see its deal drift to `Lost` (survivors < k), which means permanent data loss, and that's bad for "store and forget" users.
 - *Delegated repair key:* repair works while the client is offline. Cost: key escrow and management. The repair agent learns K_deal, so it can read the data, and if it is also a provider it regains the single-copy shortcut.
 - *Both, client-run first:* ships the simple path now and adds delegation later. Cost: both get built eventually.
@@ -172,16 +216,155 @@ Today one Sybil operator can hold a single copy and pass every challenge for all
 ## If you accept all defaults
 
 - **Liveness and safety:** the two-honest-miner halt goes away (B1), and the stage-2 math becomes honest (B2), pending the review.
-- **Speed:** throughput rises ≈50× (B4), but the slow confirmation path gets much slower (B1's deeper k plus B4's slower voter chains). Stage-2 carries typical confirmations, and the real numbers come from the multi-machine testnet.
+- **Speed:** throughput rises ≈50× (B4), but the slow confirmation path gets much slower (B1's deeper k plus B4's slower voter chains). Stage-2 carries typical confirmations, and the real numbers come from the multi-machine testnet. *(Corrected 2026-12-29: stage-1 carries them, ≈48–63 min at devnet pace; see Correction 1.)*
 - **Breaking changes:**
   - one genesis reset covers A and C;
   - a breaking wire change for every wallet and signer (C2);
-  - a storage manifest version bump (D1).
+  - a storage manifest version bump (D1). *(Corrected 2026-12-29: a client format change, not a chain break; see Correction 5.)*
 - **New obligations:**
   - nodes need NTP (B3);
   - storage clients must back up K_deal and be online to repair (D1);
   - light apps trust their RPC node (D3).
 - **Not yet chosen:** emission amount (A3, at E0) and the ε number, which can still be tightened before mainnet (B2).
+
+---
+
+## Open decisions after the deep analyses (2026-12-29)
+
+None of these has been implemented. They are grouped by the packet that needs the answer first. Each item points at the analysis that explains it.
+
+**Before Packet B starts**
+
+1. Re-confirm B1(A) and B4, knowing that typical confirmation is ≈48–63 min at devnet pace (Correction 1). If that is too slow, the levers are a larger voter share (latency ∝ 1/f_v), B1 option B (which needs review), or accepting the latency for now.
+2. B3b: the median-anchored lead cap (ii, recommended) or no median rule (iv) (B3 §3.4).
+3. B3c: 120 s on proposer blocks with a hold buffer (recommended), another value, or no rule (B3 §4).
+4. Retune the storage and payment-channel windows when Packet B lands, not in Packet D. Recommended values: epoch ≥ 2–3× the confirmation lag, SettleGrace ≥ 3× the lag, and a startup check that fails if any window is shorter than the lag. Raise the `K_PRUNE` defaults of 6 (`docker-compose.yml:64`, `scripts/devnet-acceptance.sh:25`) and enforce a multiple of k (CC 6, 7).
+5. Pull A4's small runtime-API read forward into Packet B for B3's parameters, and set `MinimumPeriod` to 1 ms (CC 11, B3 §5.4).
+6. Apply a minimum confirmed-level floor to every D2 safety delay: C1 rotation, Vault, Keystone and upgrade timelocks (CC 4).
+
+**Before Packet A starts**
+
+7. A1: a plain payout (recommended, as a tagged enum) or a committed payout. If you choose committed, approve creating C2's domain-registry module inside Packet A (CC 15).
+8. The fee destination under A2, and the matching E spec rewrite. Recommended: burn the congestion-scaled part of the fee, pay the tip (optionally plus a fixed share) to the transaction-block miner, and credit only the copy of a transaction that executed (CC 1).
+9. A deterministic voter-credit rule, and how every block gets a level that can be checked: an explicit field, a revealed proposer parent, or a stateful check (CC 2, 9).
+10. A rule for credits below the existential deposit (A1 §5.2, CC 16).
+
+**Before Packet C starts**
+
+11. C1: option 1 with delayed rotation. C2: option 1 with the refinements. Both still need your confirmation.
+12. The three C1/C2 contradictions (CC 5):
+    - **Domain separation:** a label inside the blake3 prehash (mandatory), with a v2 context host function as an optional extra, or both.
+    - **fn-dsa version:** keep 0.2.0 pinned, or upgrade to 0.4.0 first and then pin.
+    - **The key `settle` checks after a rotation:** the payer's current key, with providers settling before the rotation executes (recommended), or the key epoch recorded when the channel opened.
+13. Whether `spec_version` stays in the signed data (CC 10).
+14. Whether the reverse index is charged as a second deposit item (≈0.41 ARG) or folded into one (≈0.21 ARG). Also the sudo and proxy rotation filter, and whether pre-rotation ships before E0 or only its field shape (C1 §10).
+15. Reserve a slot for a non-rotating storage secret in keystore v3 (CC 13).
+
+**By E0**
+
+16. D1a's on-chain follow-ups: the per-deal salt in `DealParams`, and a duration cap or a higher minimum price (D1a §3.4).
+17. ε and k for real value, whether the difficulty retarget ships, deposit and reward sizing against the existential deposit, and an "E0 freeze list" in the E spec (CC 9, 18).
+
+**Fixes found along the way that need scheduling, not a decision**
+- The provider's retrieval meter checks `voucher.cumulative` instead of `min(cumulative, deposit)` (`client/storage-provider/src/protocol.rs:216-226`, `channel_auth.rs:66-70, 87-89`). One minimum-deposit channel can therefore buy unlimited strides until its settle lands (D1a §1.6).
+- `argonaut-store decode` ignores the manifest version byte (D1a §3.5).
+- The settler treats a voucher that fails `settle` with `BadSignature` as a `NothingPaid` stall. It should verify vouchers locally and quarantine bad ones (C2 §3.4).
+- The reward inherent must be impossible to duplicate or smuggle in. This is a Packet A requirement (A1 §5.1).
+
+---
+
+## Deferred items: notes for future development plans
+
+### DEFERRED: D1a (S-1) storage distinctness transform; D1b repair model (recorded 2026-12-29)
+
+Full analysis: [`phase2/D1A_STORAGE_TRANSFORM.md`](./phase2/D1A_STORAGE_TRANSFORM.md). In this note, "milestone D4/D5" means the Implementation D build milestones, not the Phase 2 questions.
+
+**Status.** D1a is deferred. D1b uses client-run repair for now; revisit it together with D1a.
+
+**What is open.**
+- One operator can hold a single copy of a file and pass every one of its n shards' challenges. For public files, and for the all-zero data shards of small files, it can hold nothing at all.
+- Data shards are plaintext. While the over-deposit gap exists, any party with a registered key can read them for about one channel deposit per provider.
+- Anyone can check for free whether a deal stores a known file, and which account owns that deal.
+- Identical files dedupe across deals.
+- Guide lines 500, 621 and 625 are false until this lands.
+
+**The fix, when revisited.**
+- After RS encoding, mask every one of the n shards: `shard_i XOR ChaCha20(K_deal, nonce = i)`.
+- Compute the roots over the masked bytes.
+- Use manifest v2: transform id, salt and a keyed plaintext commitment, never `K_deal`. Define it additively, or inside argonaut-store, so `primitives/storage` is untouched.
+- The transform is client-only. It needs no pallet, runtime, daemon or proof change, and no genesis reset.
+
+**Decide by E0 even though D1a is deferred.** These are on-chain, and cheapest before E0.
+- Where the per-deal salt lives. Recommended: a salt field in `DealParams`, optionally with the keyed commitment.
+- A deal-duration cap, a higher `MinPricePerShardEpoch` (`pallets/storage-deals/src/parameters.rs:15-17`), or both. Either bounds how long v1 deals can outlive a sunset.
+- Optional: a `repair_agent` field, a client allowlist, and a deals-by-client index.
+
+**Fix now, whether or not D1a stays deferred.**
+- The provider's retrieval meter should charge against `min(voucher.cumulative, deposit)`.
+- `argonaut-store decode` should dispatch on `Manifest.version` and reject unknown versions.
+
+**Interim rules while D1a is deferred.**
+- **Testnet warning.** Testnet storage carries a warning: there is no redundancy or confidentiality guarantee (S-1), sensitive data shouldn't be stored, and known files can be linked to the account that stored them.
+- **Milestone D5.** Repair is built client-run, with the deal key as a parameter (a no-op for v1). There is no third-party keeper.
+- **Milestone labels.** D4 and D5 may be marked "functionally complete (v1 format)", never "complete".
+- **Garbage collection.** Any blob garbage collection must count references by (deal, shard), not by root.
+- **Optional wrapper.** A client-side encrypt-before-RS wrapper gives confidentiality in the meantime.
+- **Press and the storage frontend.** Don't build Press's read path or the storage frontend until the public-content policy is decided.
+- **Price data.** Treat testnet storage-price data as provisional.
+
+**Coordination with C1 (key rotation).**
+- **Independence.** `K_deal`, or the storage secret it is derived from, must be independent of the Falcon signing key and must survive rotation. Otherwise rotating and retiring the old key makes old deals undecodable, which is permanent data loss.
+- **Keystore v3.** Reserve the storage-secret slot in keystore v3 (signer-core and signer-wasm) during Packet C.
+- **Rotation flow.** Copy the storage secret into the new keystore, and never delete the old keystore automatically.
+- **Leaks.** A leaked keystore that held the storage secret means re-uploading the data (CC 13).
+
+**D1b revisit.**
+- **Delegated repair.** Moving to delegated repair needs a choice between escrowing `K_deal` with the agent and a two-key split (a read key applied before RS, a mask key after). The agent should also be barred from providing in the same deal.
+- **The delegation grant.** It is a new signed object: it needs a domain-registry entry, a context, golden vectors and a cross-domain test (C2 §5.7).
+- **Why client-run stays the default.** It is the only repair model that works unchanged both before and after D1a.
+
+**Triggers to revisit (any one).**
+- A public testnet opens storage to outside users.
+- The storage token gains value.
+- Any storage reward, subsidy or reputation/ranking system is proposed.
+- Work starts on client-directed provider selection.
+- Press, the storage frontend or any dApp marketing durability is scheduled.
+- Milestone D5 implementation begins.
+- E0 planning starts.
+
+**Hard deadline.** Official clients create v2 by default before the first value-bearing storage deal. Preferably that happens by E0, so v1 never exists on the production chain and the v1 code can be deleted.
+
+**Prerequisites.**
+- A durable salt: an on-chain field, a re-derivable value, or a paid manifest deal.
+- A client "my deals" scan or index.
+- The storage-secret slot in the wallet keystore.
+- A KDF and manifest-v2 spec with golden vectors, alongside W-4.
+- If delegation or reader keys are wanted, a post-quantum KEM (ML-KEM) dependency.
+
+**Dependency to remember.** Under B1 + B4, beacon confirmation is delayed by ≈125 levels at k = 42 and ≈164 levels at k ≈ 58. That eats most of the ≈199-block usable proof window, because block number equals level. Retune the storage and channel windows when Packet B lands (CC 6).
+
+**Decision points.**
+1. **Key model:** keys derived from a dedicated storage secret plus a per-deal salt (recommended; needs a durable salt), or a random per-deal keyring.
+2. **Salt location:** an on-chain `DealParams` field (recommended), a re-derivable counter, or a paid manifest deal.
+3. **Key split:** one key, or a two-key split (a read key before RS and a mask key after).
+4. **Public-content policy (Press):** a weaker "public deal" label, publisher-served reads, keys for the data shards only, or research into packing.
+5. **Content moderation:** accept that content-hash deny-lists can't work after v2, so providers can refuse only by deal or by account, and record the terms-of-service position.
+6. **v1 sunset:** refuse v1 creation from some date, keep v1 decoding until the last v1 deal ends, and decide whether to cap duration.
+7. **D1b revisit:** client-run only, a delegated repair agent (escrow or two-key, with the agent barred), or both.
+8. **Provider selection:** client-directed selection, through an allowlist in `DealParams` and a diversity ranking.
+9. **Storage paid from emission:** if this ever happens, the transform is insufficient and PoRep-class sealing is required.
+
+**Docs to correct when it lands.** Guide lines 500, 621 and 625. (This brief is already corrected: Correction 5.)
+
+**Acceptance criteria when it lands.**
+- (a) Holding k masked shards cannot produce a valid proof for another shard.
+- (b) A provider holding the plaintext cannot produce its masked shard.
+- (c) An all-zero plaintext shard yields a non-constant masked root.
+- (d) Shard bytes are unreadable without `K_deal`.
+- (e) Full recovery works from the storage secret plus chain state, without the manifest.
+- (f) Client-run repair reproduces the on-chain root.
+- (g) Existing v1 deals still decode.
+- (h) Unknown manifest versions are rejected cleanly.
 
 ---
 
